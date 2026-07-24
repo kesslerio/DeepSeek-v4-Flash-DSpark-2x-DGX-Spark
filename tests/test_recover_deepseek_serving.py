@@ -59,6 +59,7 @@ class RecoverDeepseekServingTest(unittest.TestCase):
             "artifactRevision": "ds4-artifact-v1",
             "observerRevision": "dspark-rank-observer-v1",
             "adapterRevision": "deepseek-recovery-v1",
+            "metricContractRevision": "vllm-metrics-v1",
         }
         self.manifest = {
             "contractVersion": 1,
@@ -70,14 +71,43 @@ class RecoverDeepseekServingTest(unittest.TestCase):
                 "ofus": {"sourceRank": 1},
             },
         }
-        self.manifest_hash = self.recovery.hash_manifest(self.manifest)
+        self.deployment_manifest = {
+            "contractVersion": 1,
+            "boundary": {
+                "implementationRevision": "first-event-boundary-test-v1",
+                "capabilityVersion": "first-event-boundary/v1",
+                "schemaRange": "1..1",
+            },
+            "ops": {
+                "version": "watchdog-v1",
+                "classifierConfigurationHash": "b" * 64,
+            },
+            "routePolicyRevision": "routes-test",
+            "targets": [
+                {
+                    "targetId": "deepseek-v4-flash-dspark",
+                    "observerRevision": "dspark-rank-observer-v1",
+                    "adapterRevision": "deepseek-recovery-v1",
+                    "servingImageDigest": "sha256:" + "1" * 64,
+                    "servingConfigurationHash": "2" * 64,
+                    "metricContractRevision": "vllm-metrics-v1",
+                    "sourceHosts": ["john", "ofus"],
+                }
+            ],
+        }
+        self.manifest_hash = self.recovery.hash_manifest(self.deployment_manifest)
+        self.old_generations = {"john": "john-old", "ofus": "ofus-old"}
         self.authorization = {
             "contractVersion": 1,
+            "incidentId": "incident-dspark-0007",
             "incidentGeneration": 7,
             "targetId": "deepseek-v4-flash-dspark",
             "manifestHash": self.manifest_hash,
             "expiresAt": (self.now + timedelta(minutes=15)).isoformat().replace("+00:00", "Z"),
-            "commandNonce": "nonce-1234567890",
+            "invocationNonce": "nonce-1234567890",
+            "expectedServingGeneration": self.recovery.topology_generation(
+                self.old_generations
+            ),
         }
         self.inspections = {
             host: {
@@ -87,9 +117,9 @@ class RecoverDeepseekServingTest(unittest.TestCase):
                 "targetId": "deepseek-v4-flash-dspark",
                 "manifestHash": self.manifest_hash,
                 "incidentGeneration": 7,
-                "commandNonce": "nonce-1234567890",
+                "invocationNonce": "nonce-1234567890",
                 "observedAt": self.now.isoformat().replace("+00:00", "Z"),
-                "processGeneration": f"{host}-old",
+                "processGeneration": self.old_generations[host],
             }
             for host, rank in (("john", 0), ("ofus", 1))
         }
@@ -99,15 +129,18 @@ class RecoverDeepseekServingTest(unittest.TestCase):
 
     def write_inputs(self):
         manifest = self.root / "manifest.json"
+        deployment_manifest = self.root / "deployment-manifest.json"
         authorization = self.root / "authorization.json"
         manifest.write_text(json.dumps(self.manifest))
+        deployment_manifest.write_text(json.dumps(self.deployment_manifest))
         authorization.write_text(json.dumps(self.authorization))
-        return manifest, authorization
+        return manifest, deployment_manifest, authorization
 
     def recover(self, executor, **kwargs):
-        manifest, authorization = self.write_inputs()
+        manifest, deployment_manifest, authorization = self.write_inputs()
         return self.recovery.recover(
             manifest_path=manifest,
+            deployment_manifest_path=deployment_manifest,
             authorization_path=authorization,
             receipt_dir=self.root / "receipts",
             now=self.now,
@@ -117,10 +150,11 @@ class RecoverDeepseekServingTest(unittest.TestCase):
         )
 
     def test_dry_run_preflights_both_ranks_and_performs_no_mutation(self):
-        manifest, authorization = self.write_inputs()
+        manifest, deployment_manifest, authorization = self.write_inputs()
         executor = FakeExecutor(self.inspections)
         result = self.recovery.recover(
             manifest_path=manifest,
+            deployment_manifest_path=deployment_manifest,
             authorization_path=authorization,
             receipt_dir=self.root / "receipts",
             now=self.now,
@@ -148,7 +182,7 @@ class RecoverDeepseekServingTest(unittest.TestCase):
             ),
             ("manifestHash", "f" * 64),
             ("incidentGeneration", 8),
-            ("commandNonce", "different-nonce"),
+            ("invocationNonce", "different-nonce"),
         ):
             with self.subTest(field=field):
                 inspections = {host: dict(value) for host, value in self.inspections.items()}
@@ -170,6 +204,18 @@ class RecoverDeepseekServingTest(unittest.TestCase):
         executor = FakeExecutor(self.inspections)
         result = self.recover(executor)
         self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["incidentId"], "incident-dspark-0007")
+        self.assertEqual(result["invocationNonce"], "nonce-1234567890")
+        self.assertEqual(
+            result["previousServingGeneration"],
+            self.authorization["expectedServingGeneration"],
+        )
+        self.assertEqual(
+            result["newServingGeneration"],
+            self.recovery.topology_generation(
+                {"john": "john-new", "ofus": "ofus-new"}
+            ),
+        )
         self.assertEqual(
             [call for call in executor.calls if call[0] in {"start", "stream_verify"}],
             [("start", "ofus"), ("start", "john"), ("stream_verify", "john")],

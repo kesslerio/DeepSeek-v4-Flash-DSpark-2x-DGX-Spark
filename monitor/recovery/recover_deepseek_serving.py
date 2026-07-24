@@ -108,6 +108,14 @@ def hash_manifest(value):
     ).hexdigest()
 
 
+def topology_generation(rank_generations):
+    return hashlib.sha256(
+        json.dumps(
+            rank_generations, separators=(",", ":"), sort_keys=True
+        ).encode()
+    ).hexdigest()
+
+
 def load_json(path):
     try:
         raw = Path(path).read_bytes()
@@ -155,7 +163,7 @@ def atomic_write_json(path, value, *, exclusive=False):
     os.replace(temporary, path)
 
 
-def _validate_inputs(manifest, authorization, now):
+def _validate_inputs(manifest, deployment, authorization, now):
     issues = []
     if manifest.get("contractVersion") != 1 or authorization.get("contractVersion") != 1:
         issues.append("contract_version_mismatch")
@@ -163,8 +171,27 @@ def _validate_inputs(manifest, authorization, now):
         issues.append("target_mismatch")
     if manifest.get("topology") != "deepseek_tp2":
         issues.append("topology_mismatch")
-    if authorization.get("manifestHash") != hash_manifest(manifest):
+    if authorization.get("manifestHash") != hash_manifest(deployment):
         issues.append("manifest_hash_mismatch")
+    targets = deployment.get("targets", []) if isinstance(deployment, dict) else []
+    target = next(
+        (
+            item
+            for item in targets
+            if isinstance(item, dict) and item.get("targetId") == TARGET_ID
+        ),
+        {},
+    )
+    expected_target = {
+        "observerRevision": manifest.get("observerRevision"),
+        "adapterRevision": manifest.get("adapterRevision"),
+        "servingImageDigest": manifest.get("imageDigest"),
+        "servingConfigurationHash": manifest.get("configurationHash"),
+        "metricContractRevision": manifest.get("metricContractRevision"),
+        "sourceHosts": ["john", "ofus"],
+    }
+    if any(target.get(key) != value for key, value in expected_target.items()):
+        issues.append("deployment_target_mismatch")
     ranks = manifest.get("ranks")
     if not isinstance(ranks, dict) or set(ranks) != {"john", "ofus"}:
         issues.append("rank_manifest_mismatch")
@@ -173,9 +200,15 @@ def _validate_inputs(manifest, authorization, now):
     generation = authorization.get("incidentGeneration")
     if not isinstance(generation, int) or generation < 1:
         issues.append("incident_generation_invalid")
-    nonce = authorization.get("commandNonce")
+    incident_id = authorization.get("incidentId")
+    if not isinstance(incident_id, str) or not 12 <= len(incident_id) <= 128:
+        issues.append("incident_id_invalid")
+    nonce = authorization.get("invocationNonce")
     if not isinstance(nonce, str) or len(nonce) < 12:
         issues.append("command_nonce_invalid")
+    expected_generation = authorization.get("expectedServingGeneration")
+    if not isinstance(expected_generation, str) or not expected_generation:
+        issues.append("expected_serving_generation_invalid")
     if parse_time(authorization.get("expiresAt")) <= now:
         issues.append("authorization_expired")
     for field in EXPECTED_FIELDS:
@@ -204,7 +237,7 @@ def _preflight(manifest, authorization, now, executor):
             raise RecoveryError(f"manifestHash_mismatch:{host}")
         if inspection.get("incidentGeneration") != authorization["incidentGeneration"]:
             raise RecoveryError(f"incidentGeneration_mismatch:{host}")
-        if inspection.get("commandNonce") != authorization["commandNonce"]:
+        if inspection.get("invocationNonce") != authorization["invocationNonce"]:
             raise RecoveryError(f"commandNonce_mismatch:{host}")
         observed_at = parse_time(inspection.get("observedAt"))
         age = (now - observed_at).total_seconds()
@@ -223,6 +256,7 @@ def _preflight(manifest, authorization, now, executor):
 def recover(
     *,
     manifest_path,
+    deployment_manifest_path,
     authorization_path,
     receipt_dir,
     now,
@@ -231,11 +265,18 @@ def recover(
     clock=None,
 ):
     manifest = load_json(manifest_path)
+    deployment = load_json(deployment_manifest_path)
     authorization = load_json(authorization_path)
-    _validate_inputs(manifest, authorization, now)
+    _validate_inputs(manifest, deployment, authorization, now)
     if executor is None:
         raise RecoveryError("executor_required")
     inspections = _preflight(manifest, authorization, now, executor)
+    old_rank_generations = {
+        host: inspections[host]["processGeneration"] for host in ("john", "ofus")
+    }
+    previous_serving_generation = topology_generation(old_rank_generations)
+    if previous_serving_generation != authorization["expectedServingGeneration"]:
+        raise RecoveryError("serving_generation_mismatch")
     if not execute:
         return {
             "status": "validated_dry_run",
@@ -248,14 +289,24 @@ def recover(
     )
     receipt = {
         "contractVersion": 1,
+        "receiptId": (
+            "dspark:"
+            + hashlib.sha256(
+                (
+                    f"{authorization['incidentId']}:"
+                    f"{authorization['incidentGeneration']}:"
+                    f"{authorization['invocationNonce']}"
+                ).encode()
+            ).hexdigest()
+        ),
+        "incidentId": authorization["incidentId"],
         "incidentGeneration": authorization["incidentGeneration"],
         "targetId": TARGET_ID,
         "manifestHash": authorization["manifestHash"],
-        "commandNonce": authorization["commandNonce"],
+        "invocationNonce": authorization["invocationNonce"],
+        "previousServingGeneration": previous_serving_generation,
         "status": "authorized",
-        "oldRankGenerations": {
-            host: inspections[host]["processGeneration"] for host in ("john", "ofus")
-        },
+        "oldRankGenerations": old_rank_generations,
     }
     atomic_write_json(receipt_path, receipt, exclusive=True)
 
@@ -315,6 +366,7 @@ def recover(
             "john": rank_generations["john"],
             "ofus": rank_generations["ofus"],
         },
+        newServingGeneration=topology_generation(rank_generations),
         streamVerification=verification,
     )
     atomic_write_json(receipt_path, receipt)
@@ -324,6 +376,7 @@ def recover(
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--manifest", required=True)
+    parser.add_argument("--deployment-manifest", required=True)
     parser.add_argument("--authorization", required=True)
     parser.add_argument("--receipt-dir", required=True)
     parser.add_argument("--john-inspection", required=True)
@@ -338,6 +391,7 @@ def main():
     executor = DeploymentExecutor(args.script_dir, inspections)
     result = recover(
         manifest_path=args.manifest,
+        deployment_manifest_path=args.deployment_manifest,
         authorization_path=args.authorization,
         receipt_dir=args.receipt_dir,
         now=datetime.now(timezone.utc),

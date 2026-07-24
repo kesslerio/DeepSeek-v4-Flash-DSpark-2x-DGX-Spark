@@ -23,10 +23,17 @@ counters. This intentionally prevents automatic deadlock confirmation.
 
 `recovery/recover_deepseek_serving.py` preflights independently collected John
 and Ofus inspection snapshots before claiming one incident-generation receipt.
+It separately loads the immutable OpenClaw Ops deployment manifest, binds the
+authorization to that global hash, and checks that its DeepSeek target entry
+matches the local observer, adapter, image, configuration, metric contract, and
+two source hosts. The authorization also carries the Ops incident ID,
+invocation nonce, and expected topology generation.
 Its execution adapter uses only recovery-specific modes in the checked-in
 start, stop, status, and smoke scripts. A timeout or uncertain post-dispatch
 result is receipted as `ambiguous` and is never retried under the same or a new
-invocation.
+invocation. A successful receipt exposes the shared coordinator envelope plus
+the old/new per-rank generations; the topology generations are canonical hashes
+of those rank maps.
 
 Run:
 
