@@ -11,7 +11,7 @@
     "--host-guard-local"
   ],
   "thresholds": {
-    "warningAvailableKiB": 12582912,
+    "warningAvailableKiB": 9437184,
     "warningSeconds": 60,
     "criticalAvailableKiB": 6291456,
     "criticalSeconds": 30,

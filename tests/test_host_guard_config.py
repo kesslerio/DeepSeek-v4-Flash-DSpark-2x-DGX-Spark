@@ -21,6 +21,10 @@ class HostGuardConfigTest(unittest.TestCase):
                     "--host-guard-local",
                 )
                 self.assertEqual(
+                    policy["thresholds"]["warningAvailableKiB"],
+                    9 * 1024 * 1024,
+                )
+                self.assertEqual(
                     policy["thresholds"]["emergencyAvailableKiB"],
                     4 * 1024 * 1024,
                 )
