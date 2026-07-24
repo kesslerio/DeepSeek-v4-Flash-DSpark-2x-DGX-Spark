@@ -2,6 +2,12 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+LIFECYCLE_LOCK_FILE="${LIFECYCLE_LOCK_FILE:-${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/deepseek-v4-flash-lifecycle.lock}"
+exec 9>"$LIFECYCLE_LOCK_FILE"
+if ! /usr/bin/flock -n 9; then
+  echo "Another DeepSeek topology lifecycle operation is already running: $LIFECYCLE_LOCK_FILE" >&2
+  exit 75
+fi
 ENV_FILE="${ENV_FILE:-$SCRIPT_DIR/.env.dspark}"
 COMPOSE_FILE="${COMPOSE_FILE:-$SCRIPT_DIR/docker-compose.dspark.yml}"
 PROJECT_NAME="${PROJECT_NAME:-deepseek-v4-flash}"

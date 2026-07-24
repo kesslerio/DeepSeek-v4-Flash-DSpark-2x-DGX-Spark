@@ -539,6 +539,21 @@ usage terms.
 | `start-deepseek-v4-flash-dspark.sh` | worker-first launch and smoke test; image must exist on both nodes |
 | `stop-deepseek-v4-flash-dspark.sh` | stops head and worker services |
 | `status-deepseek-v4-flash-dspark.sh` | shows head/worker container state |
+
+### Host-level OOM protection
+
+`host-guard/john.json` and `host-guard/ofus.json` are protect-mode policies for
+the fleet-owned DGX host guard. At sustained critical pressure the guard calls
+`stop-deepseek-v4-flash-dspark.sh --host-guard-local`, which stops only the
+local rank without depending on the already-endangered peer or network.
+
+The protected profile retains the upstream 1,048,576-token context and six
+sequence slots, with `GPU_MEMORY_UTILIZATION=0.82` to add host headroom.
+KV cache sizing remains automatic; setting `KV_CACHE_MEMORY_BYTES` bypasses
+vLLM's profiler and previously collapsed effective capacity to 32K. Containers
+use `restart: "no"` because a single-rank Docker restart creates a fresh/stale
+NCCL generation deadlock. The start script holds a nonblocking boot-local
+lifecycle lock so two operators cannot launch the topology concurrently.
 | `logs-deepseek-v4-flash-dspark.sh` | tails head/worker DSpark logs |
 | `smoke-deepseek-v4-flash-dspark.sh` | direct concurrent OpenAI-compatible smoke test |
 | `monitor/observer/vllm_request_observer.py` | content-free John HTTP lifecycle middleware; not rank-progress proof |

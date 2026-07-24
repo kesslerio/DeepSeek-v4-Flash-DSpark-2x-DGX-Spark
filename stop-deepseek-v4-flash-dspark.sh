@@ -7,6 +7,7 @@ COMPOSE_FILE="${COMPOSE_FILE:-$SCRIPT_DIR/docker-compose.dspark.yml}"
 PROJECT_NAME="${PROJECT_NAME:-deepseek-v4-flash}"
 LEGACY_PROJECT_NAME="${LEGACY_PROJECT_NAME:-$(basename "$SCRIPT_DIR" | tr '[:upper:]' '[:lower:]')}"
 RECOVERY_RANK=""
+HOST_GUARD_LOCAL=0
 DRY_RUN="${DRY_RUN:-0}"
 
 case "${1:-}" in
@@ -14,14 +15,18 @@ case "${1:-}" in
     RECOVERY_RANK="${2:-}"
     shift 2
     ;;
+  --host-guard-local)
+    HOST_GUARD_LOCAL=1
+    shift
+    ;;
   "") ;;
   *)
-    echo "usage: $0 [--recovery-rank head|worker]" >&2
+    echo "usage: $0 [--recovery-rank head|worker | --host-guard-local]" >&2
     exit 2
     ;;
 esac
 if [ "$#" -ne 0 ] || { [ -n "$RECOVERY_RANK" ] && [ "$RECOVERY_RANK" != "head" ] && [ "$RECOVERY_RANK" != "worker" ]; }; then
-  echo "usage: $0 [--recovery-rank head|worker]" >&2
+  echo "usage: $0 [--recovery-rank head|worker | --host-guard-local]" >&2
   exit 2
 fi
 
@@ -32,13 +37,30 @@ if [ -f "$ENV_FILE" ]; then
   set +a
 fi
 
-: "${WORKER_HOST:?WORKER_HOST must be set in $ENV_FILE or environment}"
-
 cd "$SCRIPT_DIR"
 
 WORKER_DIR="${WORKER_SCRIPT_DIR:-${WORKER_DIR:-$SCRIPT_DIR}}"
 WORKER_HF_CACHE="${WORKER_HF_CACHE:-${HF_CACHE:-}}"
 WORKER_VLLM_HOST_IP="${WORKER_VLLM_HOST_IP:-}"
+
+if [ "$HOST_GUARD_LOCAL" = "1" ]; then
+  if [ "${NODE_RANK:-}" != "0" ] && [ "${NODE_RANK:-}" != "1" ]; then
+    echo "NODE_RANK must be 0 or 1 for --host-guard-local" >&2
+    exit 2
+  fi
+  if [ "$DRY_RUN" = "1" ]; then
+    echo "DRY RUN: host guard stop local rank=${NODE_RANK} project=$PROJECT_NAME"
+    exit 0
+  fi
+  echo "Host guard stopping local DSpark rank ${NODE_RANK} project ${PROJECT_NAME}..."
+  COMPOSE_DISABLE_ENV_FILE=1 docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_FILE" down
+  if [ "$LEGACY_PROJECT_NAME" != "$PROJECT_NAME" ]; then
+    COMPOSE_DISABLE_ENV_FILE=1 docker compose -p "$LEGACY_PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_FILE" down || true
+  fi
+  exit 0
+fi
+
+: "${WORKER_HOST:?WORKER_HOST must be set in $ENV_FILE or environment}"
 
 if [ -n "$RECOVERY_RANK" ]; then
   if [ "$DRY_RUN" = "1" ]; then

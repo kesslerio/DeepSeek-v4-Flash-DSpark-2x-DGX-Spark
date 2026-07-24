@@ -2,7 +2,9 @@ services:
   vllm-dspark:
     image: ${DSPARK_VLLM_IMAGE:-ghcr.io/anemll/dspark-vllm-gx10:0.1.1}
     pull_policy: if_not_present
-    restart: unless-stopped
+    # Topology lifecycle scripts are the only restart authority. Independent
+    # rank restarts can strand TP=2 in a split generation after an OOM/reboot.
+    restart: "no"
     entrypoint: []
     network_mode: host
     ipc: host
@@ -144,9 +146,9 @@ services:
         --block-size 256
         --max-model-len ${MAX_MODEL_LEN:-1048576}
         --max-num-seqs ${MAX_NUM_SEQS:-6}
-        --max-num-batched-tokens ${MAX_NUM_BATCHED_TOKENS:-8192}
+        --max-num-batched-tokens ${MAX_NUM_BATCHED_TOKENS:-16384}
         --max-cudagraph-capture-size $$(( ${MAX_NUM_SEQS:-6} * (${MTP_NUM_TOKENS:-3} + 1) ))
-        --gpu-memory-utilization ${GPU_MEMORY_UTILIZATION:-0.80}
+        --gpu-memory-utilization ${GPU_MEMORY_UTILIZATION:-0.82}
         --enable-prefix-caching
         --async-scheduling
         --enable-chunked-prefill
