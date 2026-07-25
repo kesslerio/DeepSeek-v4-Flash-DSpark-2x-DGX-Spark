@@ -15,6 +15,9 @@ API_URL="${API_URL:-http://127.0.0.1:8888/v1/models}"
 CHAT_URL="${CHAT_URL:-http://127.0.0.1:8888/v1/chat/completions}"
 WAIT_ATTEMPTS="${WAIT_ATTEMPTS:-100}"
 WAIT_SECONDS="${WAIT_SECONDS:-15}"
+AGENT_WARMUP_TOKENS="${AGENT_WARMUP_TOKENS:-22000}"
+AGENT_WARMUP_MAX_COMPLETION_TOKENS="${AGENT_WARMUP_MAX_COMPLETION_TOKENS:-524288}"
+AGENT_WARMUP_TIMEOUT_SECONDS="${AGENT_WARMUP_TIMEOUT_SECONDS:-180}"
 PORT="${PORT:-8888}"
 ENABLE_VLLM_GB10_PATCH="${ENABLE_VLLM_GB10_PATCH:-0}"
 VLLM_GB10_PATCH_DIR="${VLLM_GB10_PATCH_DIR:-$SCRIPT_DIR/vllm_patch_gb10}"
@@ -163,11 +166,11 @@ print_resolved_profile() {
   echo "  image: $DSPARK_VLLM_IMAGE"
   echo "  model: ${DSPARK_MODEL:-deepseek-ai/DeepSeek-V4-Flash-DSpark}"
   echo "  served model: ${SERVED_MODEL_NAME:-deepseek-v4-flash-dspark}"
-  echo "  max model len: ${MAX_MODEL_LEN:-1000000}"
-  echo "  max num seqs: ${MAX_NUM_SEQS:-12}"
-  echo "  max batched tokens: ${MAX_NUM_BATCHED_TOKENS:-8192}"
-  echo "  gpu memory utilization: ${GPU_MEMORY_UTILIZATION:-0.80}"
-  echo "  mtp speculative tokens: ${MTP_NUM_TOKENS:-5}"
+  echo "  max model len: ${MAX_MODEL_LEN:-1048576}"
+  echo "  max num seqs: ${MAX_NUM_SEQS:-4}"
+  echo "  max batched tokens: ${MAX_NUM_BATCHED_TOKENS:-16384}"
+  echo "  gpu memory utilization: ${GPU_MEMORY_UTILIZATION:-0.82}"
+  echo "  mtp speculative tokens: ${MTP_NUM_TOKENS:-3}"
   echo "  head host/ip: ${VLLM_HOST:-127.0.0.1} / $VLLM_HOST_IP"
   echo "  worker host/ip: $WORKER_HOST / $WORKER_VLLM_HOST_IP"
   echo "  worker dir: $WORKER_DIR"
@@ -195,6 +198,7 @@ need_cmd docker
 need_cmd ssh
 need_cmd scp
 need_cmd curl
+need_cmd python3
 
 if [ "$ENABLE_VLLM_GB10_PATCH" != "0" ] && [ "$ENABLE_VLLM_GB10_PATCH" != "1" ]; then
   echo "ENABLE_VLLM_GB10_PATCH must be 0 or 1." >&2
@@ -238,8 +242,8 @@ if [ "$MONITOR_OBSERVER_ENABLED" = "1" ]; then
     echo "Worker monitor capability must be preprovisioned in a 0700 directory at $WORKER_MONITOR_OBSERVER_DIR/capability with mode 0600 or 0400." >&2
     exit 1
   }
+  mkdir -p "$MONITOR_STATE_DIR"
 fi
-mkdir -p "$MONITOR_STATE_DIR"
 
 if [ ! -f "$DSPARK_PROPOSER_FILE" ]; then
   echo "Missing DSpark proposer bind-mount source: $DSPARK_PROPOSER_FILE" >&2
@@ -331,6 +335,44 @@ for _ in $(seq 1 "$WAIT_ATTEMPTS"); do
       -H "Content-Type: application/json" \
       -d '{"model":"'"${SERVED_MODEL_NAME:-deepseek-v4-flash-dspark}"'","messages":[{"role":"user","content":"Reply with OK."}],"max_tokens":8,"temperature":0.0}' >/dev/null
     echo "Minimal chat request succeeded."
+    if [ "$AGENT_WARMUP_TOKENS" -gt 0 ]; then
+      echo "Running ${AGENT_WARMUP_TOKENS}-token agent-shape readiness request..."
+      AGENT_WARMUP_TOKENS="$AGENT_WARMUP_TOKENS" \
+        AGENT_WARMUP_MAX_COMPLETION_TOKENS="$AGENT_WARMUP_MAX_COMPLETION_TOKENS" \
+        SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-deepseek-v4-flash-dspark}" \
+        python3 -c '
+import json
+import os
+import sys
+
+json.dump(
+    {
+        "model": os.environ["SERVED_MODEL_NAME"],
+        "messages": [
+            {
+                "role": "system",
+                "content": "You are a coding agent.",
+            },
+            {
+                "role": "user",
+                "content": "x " * int(os.environ["AGENT_WARMUP_TOKENS"])
+                + " Reply with exactly: OK",
+            }
+        ],
+        "max_completion_tokens": int(
+            os.environ["AGENT_WARMUP_MAX_COMPLETION_TOKENS"]
+        ),
+        "temperature": 0.0,
+    },
+    sys.stdout,
+)
+' \
+        | curl -fsS --max-time "$AGENT_WARMUP_TIMEOUT_SECONDS" "$CHAT_URL" \
+          -H "Content-Type: application/json" \
+          --data-binary @- >/dev/null
+      curl -fsS --max-time 5 "$API_URL" >/dev/null
+      echo "Agent-shape readiness request succeeded."
+    fi
     exit 0
   fi
   wait_with_startup_logs

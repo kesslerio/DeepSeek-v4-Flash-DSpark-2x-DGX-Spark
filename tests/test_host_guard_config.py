@@ -55,17 +55,66 @@ class HostGuardConfigTest(unittest.TestCase):
         compose = (ROOT / "docker-compose.dspark.yml").read_text()
         example = (ROOT / ".env.dspark.example").read_text()
         self.assertIn('restart: "no"', compose)
-        self.assertIn("MAX_NUM_SEQS=6", example)
+        self.assertNotIn("mem_limit:", compose)
+        self.assertIn("MAX_NUM_SEQS=4", example)
         self.assertIn("MAX_MODEL_LEN=1048576", example)
         self.assertIn("GPU_MEMORY_UTILIZATION=0.82", example)
+        self.assertIn("AGENT_WARMUP_TOKENS=22000", example)
+        self.assertIn("AGENT_WARMUP_MAX_COMPLETION_TOKENS=524288", example)
+        start = (ROOT / "start-deepseek-v4-flash-dspark.sh").read_text()
+        self.assertIn('"max_completion_tokens": int(', start)
+        self.assertIn(
+            "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True",
+            example,
+        )
+        self.assertIn(
+            'PYTORCH_CUDA_ALLOC_CONF: "${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"',
+            compose,
+        )
         self.assertNotIn("KV_CACHE_MEMORY_BYTES=", example)
         self.assertNotIn("--kv-cache-memory-bytes", compose)
+
+    def test_anemll_warmup_overlay_is_narrow_and_import_checked(self):
+        dockerfile = (
+            ROOT / "recipe/Dockerfile.anemll-warmup-overlay"
+        ).read_text()
+        self.assertIn(
+            "ghcr.io/anemll/dspark-vllm-gx10:0.1.1",
+            dockerfile,
+        )
+        self.assertEqual(dockerfile.count("\nCOPY "), 2)
+        self.assertIn("ds4_supplemental_warmup.py", dockerfile)
+        self.assertIn("patch_kernel_warmup.py", dockerfile)
+        self.assertIn("py_compile", dockerfile)
+
+        patcher = (
+            ROOT / "recipe/anemll-overlay/patch_kernel_warmup.py"
+        ).read_text()
+        self.assertIn("retaining every base warmup", patcher)
+        self.assertNotIn("TARGET.write_text(addition)", patcher)
+
+        supplemental = (
+            ROOT
+            / "recipe/overlay/vllm/model_executor/warmup/kernel_warmup.py"
+        ).read_text()
+        self.assertIn(
+            "_DEEPSEEK_V4_SPARSE_MLA_PREFILL_WARMUP_TOKENS = 16384",
+            supplemental,
+        )
 
     def test_topology_start_has_a_nonblocking_single_operator_lock(self):
         start = (ROOT / "start-deepseek-v4-flash-dspark.sh").read_text()
         self.assertIn("deepseek-v4-flash-lifecycle.lock", start)
         self.assertIn("/usr/bin/flock -n 9", start)
         self.assertIn("exit 75", start)
+        self.assertIn('AGENT_WARMUP_TOKENS="${AGENT_WARMUP_TOKENS:-22000}"', start)
+        self.assertIn("Agent-shape readiness request succeeded.", start)
+        monitor_gate = start.index('if [ "$MONITOR_OBSERVER_ENABLED" = "1" ]; then')
+        monitor_end = start.index("\nfi", monitor_gate)
+        self.assertIn(
+            'mkdir -p "$MONITOR_STATE_DIR"',
+            start[monitor_gate:monitor_end],
+        )
 
 
 if __name__ == "__main__":

@@ -9,7 +9,6 @@ services:
     network_mode: host
     ipc: host
     shm_size: "64gb"
-    mem_limit: 108g
 
     ulimits:
       memlock: -1
@@ -82,7 +81,7 @@ services:
       TILELANG_CLEANUP_TEMP_FILES: "${TILELANG_CLEANUP_TEMP_FILES:-1}"
       DG_JIT_USE_NVRTC: "${DG_JIT_USE_NVRTC:-0}"
       DG_JIT_NVCC_COMPILER: "${DG_JIT_NVCC_COMPILER:-/usr/local/cuda/bin/nvcc}"
-      PYTORCH_CUDA_ALLOC_CONF: "${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:False}"
+      PYTORCH_CUDA_ALLOC_CONF: "${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
       TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC: "${TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC:-120}"
 
       NCCL_NET: "${NCCL_NET:-IB}"
@@ -145,9 +144,9 @@ services:
         --kv-cache-dtype nvfp4_ds_mla
         --block-size 256
         --max-model-len ${MAX_MODEL_LEN:-1048576}
-        --max-num-seqs ${MAX_NUM_SEQS:-6}
+        --max-num-seqs ${MAX_NUM_SEQS:-4}
         --max-num-batched-tokens ${MAX_NUM_BATCHED_TOKENS:-16384}
-        --max-cudagraph-capture-size $$(( ${MAX_NUM_SEQS:-6} * (${MTP_NUM_TOKENS:-3} + 1) ))
+        --max-cudagraph-capture-size $$(( ${MAX_NUM_SEQS:-4} * (${MTP_NUM_TOKENS:-3} + 1) ))
         --gpu-memory-utilization ${GPU_MEMORY_UTILIZATION:-0.82}
         --enable-prefix-caching
         --async-scheduling
