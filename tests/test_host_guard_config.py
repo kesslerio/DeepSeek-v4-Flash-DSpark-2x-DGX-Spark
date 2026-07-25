@@ -10,12 +10,15 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class HostGuardConfigTest(unittest.TestCase):
-    def test_both_policies_are_protect_mode_and_use_the_local_rank_stop(self):
+    def test_both_policies_ship_observe_only_and_use_the_local_rank_stop(self):
         for host in ("john", "ofus"):
             with self.subTest(host=host):
                 policy = json.loads((ROOT / f"host-guard/{host}.json").read_text())
                 self.assertEqual(policy["hostId"], host)
-                self.assertEqual(policy["activation"], "protect")
+                # Ships observe-only: the openclaw-ops installer refuses a protect-mode policy,
+                # and the runbook mandates a 48h observe window before an operator flips this to
+                # protect on the installed host. See openclaw-ops #218 finding 16.
+                self.assertEqual(policy["activation"], "observe")
                 self.assertEqual(
                     policy["stopCommand"][-1],
                     "--host-guard-local",

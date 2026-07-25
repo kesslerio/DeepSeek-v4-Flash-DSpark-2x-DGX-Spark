@@ -1,7 +1,7 @@
 {
   "contractVersion": 1,
   "hostId": "john",
-  "activation": "protect",
+  "activation": "observe",
   "sampleIntervalSeconds": 5,
   "statePath": "/var/lib/dgx-host-guard/status.json",
   "ledgerPath": "/var/lib/dgx-host-guard/incidents.ndjson",

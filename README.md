@@ -544,8 +544,11 @@ usage terms.
 
 ### Host-level OOM protection
 
-`host-guard/john.json` and `host-guard/ofus.json` are protect-mode policies for
-the fleet-owned DGX host guard. At sustained critical pressure the guard calls
+`host-guard/john.json` and `host-guard/ofus.json` ship **observe-only** for the
+fleet-owned DGX host guard: the openclaw-ops installer refuses a protect-mode
+policy, and its runbook mandates a 48-hour observe window before an operator
+flips the installed host to protect. Once in protect mode, at sustained critical
+pressure the guard calls
 `stop-deepseek-v4-flash-dspark.sh --host-guard-local`, which stops only the
 local rank without depending on the already-endangered peer or network.
 
