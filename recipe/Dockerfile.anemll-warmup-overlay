@@ -1,0 +1,18 @@
+# syntax=docker/dockerfile:1
+
+ARG BASE_IMAGE=ghcr.io/anemll/dspark-vllm-gx10:0.1.1
+FROM ${BASE_IMAGE}
+
+LABEL io.kessler.ds4.runtime="anemll-warmup-overlay"
+
+COPY recipe/overlay/vllm/model_executor/warmup/kernel_warmup.py \
+    /usr/local/lib/python3.12/dist-packages/vllm/model_executor/warmup/ds4_supplemental_warmup.py
+COPY recipe/anemll-overlay/patch_kernel_warmup.py /tmp/patch_kernel_warmup.py
+
+RUN /usr/bin/python3 /tmp/patch_kernel_warmup.py \
+    && /usr/bin/python3 -m py_compile \
+      /usr/local/lib/python3.12/dist-packages/vllm/model_executor/warmup/kernel_warmup.py \
+      /usr/local/lib/python3.12/dist-packages/vllm/model_executor/warmup/ds4_supplemental_warmup.py \
+    && /usr/bin/python3 -c \
+      "import vllm.model_executor.warmup.kernel_warmup as k; assert callable(k.kernel_warmup)" \
+    && rm /tmp/patch_kernel_warmup.py

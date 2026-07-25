@@ -15,19 +15,21 @@ model length using the experimental `nvfp4_ds_mla` KV-cache path.
 
 ## Current runtime (this checkout)
 
-The default Docker image is the prebuilt Anemll GX10/DGX Spark port of vLLM
-0.25 with native DSpark / NVFP4 DS-MLA / b12x MoE support:
+The default Docker image is a narrow local warmup overlay on the prebuilt
+Anemll GX10/DGX Spark port of vLLM 0.25:
 
 ```text
-ghcr.io/anemll/dspark-vllm-gx10:0.1.1
+ds4-anemll-warmup:local
 ```
 
-Source: [Anemll/dspark-vllm-gx10](https://github.com/Anemll/dspark-vllm-gx10).
-Pull on **both** nodes before first start:
+Build it on **both** nodes before first start:
 
 ```bash
-docker pull ghcr.io/anemll/dspark-vllm-gx10:0.1.1
+./build-anemll-warmup-overlay.sh
 ```
+
+The overlay preserves Anemll's warmups and adds the DS4 request-preparation
+shapes used by long-context coding agents.
 
 `docker-compose.dspark.yml` is aligned with that image layout:
 
@@ -50,13 +52,13 @@ logic ships inside the image rather than as a host bind-mount.
 
 **Default agent-serving profile** (`.env.dspark.example` and README defaults):
 
-- image: `ghcr.io/anemll/dspark-vllm-gx10:0.1.1`
+- image: `ds4-anemll-warmup:local`
 - model: `deepseek-ai/DeepSeek-V4-Flash-DSpark` (HF hub id; resolved offline from cache when `HF_HUB_OFFLINE=1`)
 - `max_model_len=1048576` (**1M** — keep this as the documented default)
-- `max_num_seqs=6`
-- `max_num_batched_tokens=8192`
+- `max_num_seqs=4`
+- `max_num_batched_tokens=16384`
 - `kv_cache_dtype=nvfp4_ds_mla`
-- `gpu_memory_utilization=0.85`
+- `gpu_memory_utilization=0.82`
 - `MTP_NUM_TOKENS=3`
 - API bind address `0.0.0.0:8888`
 
@@ -65,7 +67,7 @@ specific cluster without changing the recipe default.
 
 > [!IMPORTANT]
 > This profile is meant for real deep-context agent serving: up to **1M tokens
-> per separate session** with `MAX_NUM_SEQS=6`. The KV cache is a shared pool,
+> per separate session** with `MAX_NUM_SEQS=4`. The KV cache is a shared pool,
 > so six sessions do not each reserve 1M tokens up front. Normal agent
 > sessions can run concurrently while retaining the 1M ceiling for unusually
 > long requests.
@@ -77,14 +79,14 @@ specific cluster without changing the recipe default.
 > MAX_MODEL_LEN=1048576
 > MAX_NUM_SEQS=4
 > MAX_NUM_BATCHED_TOKENS=16384
-> GPU_MEMORY_UTILIZATION=0.87
+> GPU_MEMORY_UTILIZATION=0.82
 > ```
 
 This repo documents the validated 1M NVFP4 agent profile, historical Stage-C
 checkpoints, and the current Anemll prebuilt runtime:
 
-- default `max_model_len=1048576` (1M), `max_num_seqs=6`, `kv_cache_dtype=nvfp4_ds_mla`
-- default image `ghcr.io/anemll/dspark-vllm-gx10:0.1.1` (~2.8M-token KV pool on this cluster)
+- default `max_model_len=1048576` (1M), `max_num_seqs=4`, `kv_cache_dtype=nvfp4_ds_mla`
+- default image `ds4-anemll-warmup:local` (~1.19M-token KV pool on this cluster)
 - historical Stage-C C12 pool: `3,225,280 tokens`
 - single-stream decode stayed above `50 tok/s` on validated C12 gates
 - deterministic direct prompts completed with no Chinese drift or repeated junk
@@ -115,8 +117,8 @@ Runtime:
 - model id: `deepseek-ai/DeepSeek-V4-Flash-DSpark` (HF cache under `HF_CACHE`)
 - served model name: configurable via `SERVED_MODEL_NAME` (example: `deepseek-v4-flash`)
 - `kv_cache_dtype=nvfp4_ds_mla`
-- default recipe: `max_model_len=1048576`, `max_num_seqs=6`,
-  `max_num_batched_tokens=8192`, `gpu_memory_utilization=0.85`, `MTP_NUM_TOKENS=3`
+- default recipe: `max_model_len=1048576`, `max_num_seqs=4`,
+  `max_num_batched_tokens=16384`, `gpu_memory_utilization=0.82`, `MTP_NUM_TOKENS=3`
 - `--moe-backend flashinfer_b12x`
 - `VLLM_USE_FLASHINFER_SAMPLER=1`, `VLLM_USE_B12X_WO_PROJECTION=1`
 - `HF_HUB_OFFLINE=1` recommended after both nodes have a complete hub cache
@@ -126,9 +128,9 @@ Runtime:
 Boot evidence on this cluster (Anemll image, 1M max-model-len profile):
 
 ```text
-Available KV cache memory: 19.03 GiB
-GPU KV cache size: 2,826,378 tokens
-Maximum concurrency for 1,048,576 tokens per request: 2.70x
+Available KV cache memory: 11.58 GiB
+GPU KV cache size: 1,186,366 tokens
+Maximum concurrency for 1,048,576 tokens per request: 1.13x
 Application startup complete.
 ```
 
@@ -386,9 +388,9 @@ Three independent knobs, often confused:
 
 | knob | what it is | this build |
 | --- | --- | --- |
-| **KV cache pool** | total shared KV memory in tokens, sized from `gpu_memory_utilization` after weights load | ~2.8M tokens on Anemll image (this checkout); ~3.2M on historical Stage-C C12 |
+| **KV cache pool** | total shared KV memory in tokens, sized from `gpu_memory_utilization` after weights load | ~1.19M tokens on the protected warmup image; ~3.2M on historical Stage-C C12 |
 | `max_model_len` | per-request **ceiling** — how long any one request may grow | **1,048,576 (1M)** default |
-| `max_num_seqs` | **concurrency cap** — max active sequences the scheduler runs at once | 6 |
+| `max_num_seqs` | **concurrency cap** — max active sequences the scheduler runs at once | 4 |
 
 The pool is **shared and allocated on demand**: PagedAttention hands KV blocks
 to each request as it generates tokens and frees them when it finishes.
@@ -399,22 +401,22 @@ NOT pre-allocate `max_num_seqs × max_model_len` of KV. So the real constraint i
 sum(live tokens across all active requests) <= KV pool
 ```
 
-Worked examples at 1M ceiling / 6 slots:
+Worked examples at 1M ceiling / 4 slots:
 
 ```
-6 requests x  50k tokens =  300k   fits easily
-6 requests x 200k tokens =  1.2M   fits in the Anemll / C12 pools
-6 requests x 500k tokens =  3.0M   near pool capacity depending on image
-3 requests x 1M   tokens =  3.0M   near pool capacity depending on image
-6 requests x 1M   tokens =  6.0M   impossible — excess requests queue/preempt
+4 requests x  50k tokens =  200k   fits easily
+4 requests x 200k tokens =  800k   fits in the protected pool
+2 requests x 500k tokens =  1.0M   near protected pool capacity
+1 request  x 1M   tokens =  1.0M   fits
+4 requests x 1M   tokens =  4.0M   impossible — excess requests queue/preempt
 ```
 
-The boot log's `Maximum concurrency for 1,048,576 tokens per request: ~2.7x`
-(Anemll image on this cluster) only means a few *simultaneous full-1M*
-requests fit. Agent turns are almost never near 1M, so six normal-length
-sessions share the pool while the 1M ceiling stays available for the rare long
-one. That is exactly why `1M + max_num_seqs=6` is useful: you are not
-reserving 6×1M, you are sharing one pool across short requests under a high
+The protected boot log's
+`Maximum concurrency for 1,048,576 tokens per request: 1.13x` means one
+full-1M request fits. Agent turns are almost never near 1M, so four
+normal-length sessions share the pool while the 1M ceiling stays available for
+the rare long one. That is exactly why `1M + max_num_seqs=4` is useful: you are
+not reserving 4×1M, you are sharing one pool across short requests under a high
 ceiling.
 
 ## Gotcha: gibberish, loops, Chinese drift, or prompt/XML leakage
@@ -539,8 +541,31 @@ usage terms.
 | `start-deepseek-v4-flash-dspark.sh` | worker-first launch and smoke test; image must exist on both nodes |
 | `stop-deepseek-v4-flash-dspark.sh` | stops head and worker services |
 | `status-deepseek-v4-flash-dspark.sh` | shows head/worker container state |
+
+### Host-level OOM protection
+
+`host-guard/john.json` and `host-guard/ofus.json` ship **observe-only** for the
+fleet-owned DGX host guard: the openclaw-ops installer refuses a protect-mode
+policy, and its runbook mandates a 48-hour observe window before an operator
+flips the installed host to protect. Once in protect mode, at sustained critical
+pressure the guard calls
+`stop-deepseek-v4-flash-dspark.sh --host-guard-local`, which stops only the
+local rank without depending on the already-endangered peer or network.
+
+The protected profile retains the upstream 1,048,576-token context and four
+sequence slots, with `GPU_MEMORY_UTILIZATION=0.82` to add host headroom.
+KV cache sizing remains automatic; setting `KV_CACHE_MEMORY_BYTES` bypasses
+vLLM's profiler and previously collapsed effective capacity to 32K. Containers
+use `restart: "no"` because a single-rank Docker restart creates a fresh/stale
+NCCL generation deadlock. The start script holds a nonblocking boot-local
+lifecycle lock so two operators cannot launch the topology concurrently, and
+requires an agent-shaped 22K-token request with the OMP completion budget before
+declaring the topology ready.
 | `logs-deepseek-v4-flash-dspark.sh` | tails head/worker DSpark logs |
 | `smoke-deepseek-v4-flash-dspark.sh` | direct concurrent OpenAI-compatible smoke test |
+| `monitor/observer/vllm_request_observer.py` | content-free John HTTP lifecycle middleware; not rank-progress proof |
+| `monitor/sentinel/model_serving_sentinel.py` | independent, atomic U4 evidence emitter for each rank |
+| `monitor/recovery/recover_deepseek_serving.py` | manifest-bound worker-first recovery transaction |
 | `validate-dspark-config.sh` | renders and checks the local DSpark compose/env config |
 | `prepare-dspark-model-cache.sh` | downloads/verifies the model cache |
 | `build-dspark-vllm-runtime.sh` | optional Stage-C local image build (not required for Anemll) |
@@ -593,9 +618,9 @@ recipe default):
 
 - `VLLM_HOST=0.0.0.0` if Hermes/OpenClaw or another machine must reach the API
 - `MAX_MODEL_LEN=1048576` (**1M**)
-- `MAX_NUM_SEQS=6`
-- `MAX_NUM_BATCHED_TOKENS=8192`
-- `GPU_MEMORY_UTILIZATION=0.85`
+- `MAX_NUM_SEQS=4`
+- `MAX_NUM_BATCHED_TOKENS=16384`
+- `GPU_MEMORY_UTILIZATION=0.82`
 - `MTP_NUM_TOKENS=3`
 - `HF_HUB_OFFLINE=1` after both nodes have a full model cache
 - `VLLM_USE_FLASHINFER_SAMPLER=1`
@@ -761,6 +786,33 @@ Before pointing an agent harness at the endpoint, run the included smoke test:
 ./smoke-deepseek-v4-flash-dspark.sh
 ```
 
+The six-request smoke remains an operator test. Recovery uses
+`--single-stream-recovery`, which issues exactly one bounded streaming request
+and requires both a first SSE event and terminal `[DONE]`.
+
+## Recovery evidence limitation
+
+The optional vLLM middleware observes HTTP lifecycle only on John. Independent
+rank progress instead comes from a fail-closed `sitecustomize.py` hook around
+the pinned image's
+`vllm.v1.worker.gpu_worker.Worker.execute_model(self, scheduler_output)`. The
+hook requires exact vLLM version
+`0.25.2.dev0+g752a3a504.d20260714`, module path, method signature, observer
+revision, and an independently preprovisioned owner-only capability on each
+host. It increments scheduled-token and completion counters only after a
+successful worker call and persists no request IDs or content.
+
+If either hook cannot install or its atomic artifact is absent, stale, bound to
+a different rank/generation/revision, or only contains HTTP lifecycle evidence,
+that rank reports `unknown`; the deployment is not eligible for automatic
+deadlock recovery. HTTP responsiveness and GPU utilization are diagnostic only.
+
+The recovery adapter validates repository, image, configuration, artifact,
+observer, and adapter revisions on both ranks before either stop. Its strict
+recovery stop mode positively checks both ranks are stopped, starts Ofus before
+John, requires fresh process generations, and performs the single streaming
+verification. Ordinary operator stop behavior remains unchanged.
+
 If direct OpenAI-compatible prompts are clean but an agent still garbles,
 investigate the agent session, fallback list, or harness prompt replay before
 blaming the DSpark weights.
@@ -783,9 +835,9 @@ blaming the DSpark weights.
   sampling, batching, context length, WO projection, compressed MLA, or the
   confidence scheduler.
 - The **default** agent-serving profile is `MAX_MODEL_LEN=1048576` (1M),
-  `MAX_NUM_SEQS=6`, `MAX_NUM_BATCHED_TOKENS=8192`,
-  `GPU_MEMORY_UTILIZATION=0.85`, `MTP_NUM_TOKENS=3`,
-  `DSPARK_VLLM_IMAGE=ghcr.io/anemll/dspark-vllm-gx10:0.1.1`,
+  `MAX_NUM_SEQS=4`, `MAX_NUM_BATCHED_TOKENS=16384`,
+  `GPU_MEMORY_UTILIZATION=0.82`, `MTP_NUM_TOKENS=3`,
+  `DSPARK_VLLM_IMAGE=ds4-anemll-warmup:local`,
   `VLLM_USE_FLASHINFER_SAMPLER=1`, `VLLM_DSPARK_GPU_REJECTED_CONTEXT_MASK=1`,
   `VLLM_USE_B12X_WO_PROJECTION=1`, no generation override, and
   `VLLM_DSV4_B12X_COMPRESSED_MLA=0`. Local `.env.dspark` may temporarily lower

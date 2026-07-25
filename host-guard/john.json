@@ -1,0 +1,23 @@
+{
+  "contractVersion": 1,
+  "hostId": "john",
+  "activation": "observe",
+  "sampleIntervalSeconds": 5,
+  "statePath": "/var/lib/dgx-host-guard/status.json",
+  "ledgerPath": "/var/lib/dgx-host-guard/incidents.ndjson",
+  "stopTimeoutSeconds": 90,
+  "stopCommand": [
+    "/home/kesslerio/DeepSeek-v4-Flash-DSpark-2x-DGX-Spark/stop-deepseek-v4-flash-dspark.sh",
+    "--host-guard-local"
+  ],
+  "thresholds": {
+    "warningAvailableKiB": 9437184,
+    "warningSeconds": 60,
+    "criticalAvailableKiB": 6291456,
+    "criticalSeconds": 30,
+    "emergencyAvailableKiB": 4194304,
+    "emergencySeconds": 10,
+    "psiFullAvg10": 5,
+    "swapGrowthKiBPerMinute": 1048576
+  }
+}

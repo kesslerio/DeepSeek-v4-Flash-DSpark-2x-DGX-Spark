@@ -37,7 +37,7 @@ _DEEPSEEK_V4_SPARSE_MLA_BACKENDS = frozenset(
 )
 
 _DEEPSEEK_V4_SPARSE_MLA_MIXED_WARMUP_TOKENS = 16
-_DEEPSEEK_V4_SPARSE_MLA_PREFILL_WARMUP_TOKENS = 8192
+_DEEPSEEK_V4_SPARSE_MLA_PREFILL_WARMUP_TOKENS = 16384
 _DEEPSEEK_V4_DSPARK_DECODE_AUTOTUNE_SEQ_LENS = (512, 2048)
 _DEEPSEEK_V4_DSPARK_SHORT_PREFILL_WARMUP_TOKENS = (12, 16, 20, 32)
 _DEEPSEEK_V4_DSPARK_ROUTE_PACK_PREFILL_TOKENS = (
@@ -87,6 +87,14 @@ def _has_deepseek_v4_sparse_mla_backend(runner: "GPUModelRunner") -> bool:
 
 def _clamp_warmup_tokens(num_tokens: int, max_tokens: int) -> int:
     return max(0, min(num_tokens, max_tokens))
+
+
+def _deepseek_v4_sparse_mla_warmup_enabled() -> bool:
+    # The prebuilt Anemll 0.1.1 image predates this vLLM env accessor. Keep
+    # warmup enabled there while preserving the overlay runtime's kill switch.
+    return bool(
+        getattr(envs, "VLLM_ENABLE_DEEPSEEK_V4_SPARSE_MLA_WARMUP", True)
+    )
 
 
 def _runner_max_num_tokens(runner: "GPUModelRunner") -> int:
@@ -483,10 +491,29 @@ def _deepseek_v4_slot_mapping_warmup(runner: "GPUModelRunner") -> None:
             runner.query_start_loc.gpu[:2].copy_(saved_query_start_loc_gpu)
 
 
+def _deepseek_v4_global_topk_warmup(worker: "Worker") -> None:
+    """Pre-JIT local-to-global sparse-index conversion."""
+    from vllm.models.deepseek_v4.common.ops.cache_utils import (
+        compute_global_topk_indices_and_lens,
+    )
+
+    runner = worker.model_runner
+    hf_config = _deepseek_v4_hf_config(worker)
+    topk = int(getattr(hf_config, "index_topk", 512) or 512)
+    device = runner.device
+    compute_global_topk_indices_and_lens(
+        torch.zeros((1, topk), dtype=torch.int32, device=device),
+        torch.zeros(1, dtype=torch.int32, device=device),
+        torch.zeros((1, 1), dtype=torch.int32, device=device),
+        256,
+        torch.ones(1, dtype=torch.bool, device=device),
+    )
+
+
 @torch.inference_mode()
 def _deepseek_v4_request_prep_warmup(worker: "Worker") -> None:
     """Pre-JIT the slot-mapping kernel before the first real request."""
-    if not envs.VLLM_ENABLE_DEEPSEEK_V4_SPARSE_MLA_WARMUP:
+    if not _deepseek_v4_sparse_mla_warmup_enabled():
         return
 
     runner = worker.model_runner
@@ -497,6 +524,7 @@ def _deepseek_v4_request_prep_warmup(worker: "Worker") -> None:
 
     logger.info("Warming up DeepSeek V4 request preparation kernels.")
     _deepseek_v4_slot_mapping_warmup(runner)
+    _deepseek_v4_global_topk_warmup(worker)
     _deepseek_v4_b12x_route_pack_warmup(worker)
     _deepseek_v4_spec_decode_padded_kernel_warmup(worker)
     _deepseek_v4_rejection_sampler_warmup(worker)
@@ -604,7 +632,7 @@ def _deepseek_v4_sparse_mla_attention_warmup(worker: "Worker") -> None:
     second-chunk prefill (prior context) — the last covers
     `_build_prefill_chunk_metadata_kernel`'s alt-shape specialization.
     """
-    if not envs.VLLM_ENABLE_DEEPSEEK_V4_SPARSE_MLA_WARMUP:
+    if not _deepseek_v4_sparse_mla_warmup_enabled():
         return
 
     runner = worker.model_runner
