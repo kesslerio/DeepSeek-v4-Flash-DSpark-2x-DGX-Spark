@@ -15,10 +15,12 @@ if [ -n "${THIS_NODE_HF_CACHE:-}" ]; then
   HF_CACHE="$THIS_NODE_HF_CACHE"
 fi
 
-: "${DSPARK_MODEL:=deepseek-ai/DeepSeek-V4-Flash-DSpark}"
+: "${DSPARK_MODEL:=deepseek-ai/DeepSeek-V4-Flash-0731}"
+: "${DSPARK_MODEL_REVISION:=9e165c30e2704aec5d9d593cce3eebd58bbef1cb}"
 : "${HF_CACHE:=$HOME/.cache/huggingface}"
 : "${HF_DOWNLOAD_WORKERS:=1}"
-: "${DSPARK_VLLM_IMAGE:=vllm-dspark-runtime:dspark-nvfp4-stage-c}"
+: "${DSPARK_VLLM_IMAGE:=ghcr.io/anemll/dspark-vllm-gx10@sha256:a83948492cf13df455170fb42885f5ef4db54fefe0feff0f841ecbff464ac9d8}"
+EXPECTED_DSPARK_VLLM_IMAGE="ghcr.io/anemll/dspark-vllm-gx10@sha256:a83948492cf13df455170fb42885f5ef4db54fefe0feff0f841ecbff464ac9d8"
 # Anemll image ships python at /usr/bin/python3 (Stage-C used /opt/env/bin/python).
 : "${IMAGE_PYTHON:=/usr/bin/python3}"
 
@@ -30,15 +32,28 @@ need_cmd() {
 }
 
 verify_local_image() {
+  if [ "$DSPARK_VLLM_IMAGE" != "$EXPECTED_DSPARK_VLLM_IMAGE" ]; then
+    echo "Refusing to use an unapproved runtime image: $DSPARK_VLLM_IMAGE" >&2
+    echo "Expected the pinned GA image: $EXPECTED_DSPARK_VLLM_IMAGE" >&2
+    exit 1
+  fi
   docker image inspect "$DSPARK_VLLM_IMAGE" >/dev/null || {
     echo "Missing local Docker image $DSPARK_VLLM_IMAGE. Run ./build-dspark-vllm-runtime.sh first." >&2
     exit 1
   }
+  if ! docker image inspect "$DSPARK_VLLM_IMAGE" --format '{{json .RepoDigests}}' | grep -Fq "$EXPECTED_DSPARK_VLLM_IMAGE"; then
+    echo "Local Docker image is not verified against the pinned GA digest: $DSPARK_VLLM_IMAGE" >&2
+    exit 1
+  fi
 }
 
 verify_worker_image() {
   ssh -o BatchMode=yes -o ConnectTimeout=10 "$WORKER_HOST" "docker image inspect '$DSPARK_VLLM_IMAGE' >/dev/null" || {
     echo "Missing worker Docker image $DSPARK_VLLM_IMAGE. Run ./build-dspark-vllm-runtime.sh first." >&2
+    exit 1
+  }
+  ssh -o BatchMode=yes -o ConnectTimeout=10 "$WORKER_HOST" "docker image inspect '$DSPARK_VLLM_IMAGE' --format '{{json .RepoDigests}}' | grep -Fq '$EXPECTED_DSPARK_VLLM_IMAGE'" || {
+    echo "Worker Docker image is not verified against the pinned GA digest: $DSPARK_VLLM_IMAGE" >&2
     exit 1
   }
 }
@@ -58,10 +73,11 @@ run_download() {
     -e TRANSFORMERS_OFFLINE=0 \
     -e HF_HUB_DISABLE_XET="${HF_HUB_DISABLE_XET:-1}" \
     -e DSPARK_MODEL="$DSPARK_MODEL" \
+    -e DSPARK_MODEL_REVISION="$DSPARK_MODEL_REVISION" \
     -e HF_DOWNLOAD_WORKERS="$HF_DOWNLOAD_WORKERS" \
     --entrypoint "$IMAGE_PYTHON" \
     "$DSPARK_VLLM_IMAGE" \
-    -c 'from huggingface_hub import snapshot_download; import os; print(snapshot_download(os.environ["DSPARK_MODEL"], max_workers=int(os.environ.get("HF_DOWNLOAD_WORKERS", "1"))))'
+    -c 'from huggingface_hub import snapshot_download; import os; print(snapshot_download(os.environ["DSPARK_MODEL"], revision=os.environ["DSPARK_MODEL_REVISION"], max_workers=int(os.environ.get("HF_DOWNLOAD_WORKERS", "1"))))'
 }
 
 verify_cache() {
@@ -73,6 +89,7 @@ verify_cache() {
     -e TRANSFORMERS_OFFLINE=1 \
     -e HF_HUB_DISABLE_XET="${HF_HUB_DISABLE_XET:-1}" \
     -e DSPARK_MODEL="$DSPARK_MODEL" \
+    -e DSPARK_MODEL_REVISION="$DSPARK_MODEL_REVISION" \
     --entrypoint "$IMAGE_PYTHON" \
     "$DSPARK_VLLM_IMAGE" \
     - <<'PY'
@@ -81,7 +98,13 @@ import os
 from pathlib import Path
 from huggingface_hub import snapshot_download
 
-path = Path(snapshot_download(os.environ["DSPARK_MODEL"], local_files_only=True))
+path = Path(snapshot_download(
+    os.environ["DSPARK_MODEL"],
+    revision=os.environ["DSPARK_MODEL_REVISION"],
+    local_files_only=True,
+))
+if path.name != os.environ["DSPARK_MODEL_REVISION"]:
+    raise SystemExit(f"resolved snapshot {path.name} does not match pinned revision {os.environ['DSPARK_MODEL_REVISION']}")
 index_path = path / "model.safetensors.index.json"
 index = json.loads(index_path.read_text())
 needed = sorted(set(index["weight_map"].values()))
@@ -93,6 +116,10 @@ if missing:
     for name in missing[:20]:
         print(f"missing {name}")
     raise SystemExit(1)
+encoding = path / "encoding" / "encoding_dsv4.py"
+print(f"encoding_present={encoding.is_file()}")
+if not encoding.is_file():
+    raise SystemExit("missing encoding/encoding_dsv4.py")
 PY
 }
 

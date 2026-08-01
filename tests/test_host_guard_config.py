@@ -58,7 +58,9 @@ class HostGuardConfigTest(unittest.TestCase):
         self.assertNotIn("mem_limit:", compose)
         self.assertIn("MAX_NUM_SEQS=4", example)
         self.assertIn("MAX_MODEL_LEN=1048576", example)
-        self.assertIn("GPU_MEMORY_UTILIZATION=0.82", example)
+        self.assertIn("MAX_NUM_BATCHED_TOKENS=8192", example)
+        self.assertIn("GPU_MEMORY_UTILIZATION=0.80", example)
+        self.assertIn("MTP_NUM_TOKENS=5", example)
         self.assertIn("AGENT_WARMUP_TOKENS=22000", example)
         self.assertIn("AGENT_WARMUP_MAX_COMPLETION_TOKENS=524288", example)
         start = (ROOT / "start-deepseek-v4-flash-dspark.sh").read_text()
@@ -73,6 +75,79 @@ class HostGuardConfigTest(unittest.TestCase):
         )
         self.assertNotIn("KV_CACHE_MEMORY_BYTES=", example)
         self.assertNotIn("--kv-cache-memory-bytes", compose)
+
+    def test_ga_checkpoint_revision_and_stable_alias_are_explicit(self):
+        example = (ROOT / ".env.dspark.example").read_text()
+        compose = (ROOT / "docker-compose.dspark.yml").read_text()
+        start = (ROOT / "start-deepseek-v4-flash-dspark.sh").read_text()
+        prepare = (ROOT / "prepare-dspark-model-cache.sh").read_text()
+        benchmark = (ROOT / "scripts/benchmark-0731.py").read_text()
+        self.assertIn("DSPARK_MODEL=deepseek-ai/DeepSeek-V4-Flash-0731", example)
+        self.assertIn(
+            "DSPARK_MODEL_REVISION=9e165c30e2704aec5d9d593cce3eebd58bbef1cb",
+            example,
+        )
+        self.assertIn("SERVED_MODEL_NAME=deepseek-v4-flash-0731", example)
+        self.assertIn("SERVED_MODEL_COMPAT_ALIAS=deepseek-v4-flash-dspark", example)
+        self.assertIn("--revision ${DSPARK_MODEL_REVISION:-9e165c30e2704aec5d9d593cce3eebd58bbef1cb}", compose)
+        self.assertIn("--served-model-name ${SERVED_MODEL_NAME:-deepseek-v4-flash-0731} ${SERVED_MODEL_COMPAT_ALIAS:-deepseek-v4-flash-dspark}", compose)
+        self.assertIn("VLLM_USE_BREAKABLE_CUDAGRAPH", compose)
+        self.assertIn("encoding/encoding_dsv4.py", compose)
+        self.assertIn("snapshots/$${DSPARK_MODEL_REVISION}/encoding/encoding_dsv4.py", compose)
+        self.assertIn("sha256:a83948492cf13df455170fb42885f5ef4db54fefe0feff0f841ecbff464ac9d8", benchmark)
+        self.assertIn("Refusing to start with an unapproved runtime image", start)
+        self.assertIn("RepoDigests", start)
+        self.assertIn("Refusing to use an unapproved runtime image", prepare)
+        self.assertIn("RepoDigests", prepare)
+        self.assertIn("Refusing to start a non-GA checkpoint", start)
+        self.assertIn("Refusing to start an unpinned or untested GA revision", start)
+        self.assertIn('joined = ", ".join(missing)', start)
+        self.assertNotIn("{', '.join(missing)}", start)
+
+    def test_start_dry_run_rejects_non_ga_model_revision_and_names(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base = {
+                "DSPARK_MODEL": "deepseek-ai/DeepSeek-V4-Flash-0731",
+                "DSPARK_MODEL_REVISION": "9e165c30e2704aec5d9d593cce3eebd58bbef1cb",
+                "SERVED_MODEL_NAME": "deepseek-v4-flash-0731",
+                "SERVED_MODEL_COMPAT_ALIAS": "deepseek-v4-flash-dspark",
+                "DSPARK_VLLM_IMAGE": "ghcr.io/anemll/dspark-vllm-gx10@sha256:a83948492cf13df455170fb42885f5ef4db54fefe0feff0f841ecbff464ac9d8",
+            }
+            for key, expected in (
+                ("DSPARK_MODEL", "Refusing to start a non-GA checkpoint"),
+                ("DSPARK_MODEL_REVISION", "Refusing to start an unpinned or untested GA revision"),
+                ("SERVED_MODEL_NAME", "Refusing to start with unexpected GA model names"),
+                ("SERVED_MODEL_COMPAT_ALIAS", "Refusing to start with unexpected GA model names"),
+                ("DSPARK_VLLM_IMAGE", "Refusing to start with an unapproved runtime image"),
+            ):
+                with self.subTest(key=key):
+                    values = dict(base)
+                    values[key] = "invalid"
+                    env_file = root / f"{key}.env"
+                    env_file.write_text("".join(f"{name}={value}\n" for name, value in values.items()))
+                    result = subprocess.run(
+                        [str(ROOT / "start-deepseek-v4-flash-dspark.sh"), "--recovery-rank", "head"],
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                        env={
+                            **os.environ,
+                            "ENV_FILE": str(env_file),
+                            "DRY_RUN": "1",
+                            "LIFECYCLE_LOCK_FILE": str(root / f"{key}.lock"),
+                        },
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(expected, result.stderr)
+
+    def test_stage_c_switches_are_not_injected_into_default_compose(self):
+        compose = (ROOT / "docker-compose.dspark.yml").read_text()
+        override = (ROOT / "docker-compose.stage-c.override.yml").read_text()
+        self.assertNotIn("VLLM_USE_B12X_WO_PROJECTION:", compose)
+        self.assertNotIn("VLLM_DSPARK_CONFIDENCE_THRESHOLD:", compose)
+        self.assertIn("VLLM_USE_B12X_WO_PROJECTION:", override)
+        self.assertIn("VLLM_DSPARK_CONFIDENCE_THRESHOLD:", override)
 
     def test_anemll_warmup_overlay_is_narrow_and_import_checked(self):
         dockerfile = (

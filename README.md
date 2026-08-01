@@ -1,6 +1,6 @@
-# DeepSeek V4 Flash DSpark C12 NVFP4 KV on 2x DGX Spark
+# DeepSeek V4 Flash GA 0731 DSpark on 2x DGX Spark
 
-Self-contained two-node DGX Spark recipe for serving `DeepSeek-V4-Flash-DSpark`
+Self-contained two-node DGX Spark recipe for serving `DeepSeek-V4-Flash-0731`
 with vLLM TP=2, DSpark speculative decoding, and a **1M-token** default max
 model length using the experimental `nvfp4_ds_mla` KV-cache path.
 
@@ -15,21 +15,21 @@ model length using the experimental `nvfp4_ds_mla` KV-cache path.
 
 ## Current runtime (this checkout)
 
-The default Docker image is a narrow local warmup overlay on the prebuilt
-Anemll GX10/DGX Spark port of vLLM 0.25:
+The default Docker image is the prebuilt Anemll GX10/DGX Spark port of vLLM
+0.25 with native DSpark / NVFP4 DS-MLA support:
 
 ```text
-ds4-anemll-warmup:local
+ghcr.io/anemll/dspark-vllm-gx10:0.1.1
 ```
 
-Build it on **both** nodes before first start:
+Pull it on **both** nodes before first start:
 
 ```bash
-./build-anemll-warmup-overlay.sh
+docker pull ghcr.io/anemll/dspark-vllm-gx10:0.1.1
 ```
 
-The overlay preserves Anemll's warmups and adds the DS4 request-preparation
-shapes used by long-context coding agents.
+The pinned GA checkpoint supplies its own message encoder. The compose command
+installs that encoder from the exact Hub snapshot before vLLM imports it.
 
 `docker-compose.dspark.yml` is aligned with that image layout:
 
@@ -52,14 +52,18 @@ logic ships inside the image rather than as a host bind-mount.
 
 **Default agent-serving profile** (`.env.dspark.example` and README defaults):
 
-- image: `ds4-anemll-warmup:local`
-- model: `deepseek-ai/DeepSeek-V4-Flash-DSpark` (HF hub id; resolved offline from cache when `HF_HUB_OFFLINE=1`)
+- image: `ghcr.io/anemll/dspark-vllm-gx10:0.1.1`
+- protected profile pins the arm64 manifest digest
+  `sha256:a83948492cf13df455170fb42885f5ef4db54fefe0feff0f841ecbff464ac9d8`
+- model: `deepseek-ai/DeepSeek-V4-Flash-0731` at revision `9e165c30e2704aec5d9d593cce3eebd58bbef1cb`
+- served names: canonical `deepseek-v4-flash-0731`; stable alias `deepseek-v4-flash-dspark`
 - `max_model_len=1048576` (**1M** — keep this as the documented default)
 - `max_num_seqs=4`
-- `max_num_batched_tokens=16384`
+- `max_num_batched_tokens=8192`
 - `kv_cache_dtype=nvfp4_ds_mla`
-- `gpu_memory_utilization=0.82`
-- `MTP_NUM_TOKENS=3`
+- `gpu_memory_utilization=0.80`
+- `MTP_NUM_TOKENS=5`
+- `VLLM_USE_BREAKABLE_CUDAGRAPH=0`
 - API bind address `0.0.0.0:8888`
 
 Local `.env.dspark` may lower `MAX_MODEL_LEN` (for example `512000`) for a
@@ -68,7 +72,7 @@ specific cluster without changing the recipe default.
 > [!IMPORTANT]
 > This profile is meant for real deep-context agent serving: up to **1M tokens
 > per separate session** with `MAX_NUM_SEQS=4`. The KV cache is a shared pool,
-> so six sessions do not each reserve 1M tokens up front. Normal agent
+> so four sessions do not each reserve 1M tokens up front. Normal agent
 > sessions can run concurrently while retaining the 1M ceiling for unusually
 > long requests.
 
@@ -78,15 +82,18 @@ specific cluster without changing the recipe default.
 > ```env
 > MAX_MODEL_LEN=1048576
 > MAX_NUM_SEQS=4
-> MAX_NUM_BATCHED_TOKENS=16384
-> GPU_MEMORY_UTILIZATION=0.82
+> MAX_NUM_BATCHED_TOKENS=8192
+> GPU_MEMORY_UTILIZATION=0.80
+> MTP_NUM_TOKENS=5
 > ```
 
-This repo documents the validated 1M NVFP4 agent profile, historical Stage-C
-checkpoints, and the current Anemll prebuilt runtime:
+This repo documents the protected GA 1M NVFP4 agent profile, historical
+preview/Stage-C checkpoints, and the current Anemll prebuilt runtime:
 
-- default `max_model_len=1048576` (1M), `max_num_seqs=4`, `kv_cache_dtype=nvfp4_ds_mla`
-- default image `ds4-anemll-warmup:local` (~1.19M-token KV pool on this cluster)
+- default checkpoint `deepseek-ai/DeepSeek-V4-Flash-0731` at the pinned revision
+- default `max_model_len=1048576` (1M), `max_num_seqs=4`, `max_num_batched_tokens=8192`, `kv_cache_dtype=nvfp4_ds_mla`
+- default image `ghcr.io/anemll/dspark-vllm-gx10:0.1.1`
+- GA local acceptance is pending the two-node canary and evidence capture
 - historical Stage-C C12 pool: `3,225,280 tokens`
 - single-stream decode stayed above `50 tok/s` on validated C12 gates
 - deterministic direct prompts completed with no Chinese drift or repeated junk
@@ -106,26 +113,27 @@ path does not switch production to fp8 or a smaller fallback model.
 
 ## Result
 
-### Live Anemll image lane (this checkout)
+### GA 0731 lane (promotion candidate)
 
-Validated worker-first launch with the prebuilt Anemll image and this repo's
-compose/start scripts (TP=2, two nodes).
+The current promotion candidate uses the prebuilt Anemll image and this
+repo's compose/start scripts (TP=2, two nodes). Live GA acceptance remains a
+bounded canary step; see [`docs/DEEPSEEK_V4_FLASH_0731.md`](docs/DEEPSEEK_V4_FLASH_0731.md).
 
 Runtime:
 
 - image: `ghcr.io/anemll/dspark-vllm-gx10:0.1.1`
-- model id: `deepseek-ai/DeepSeek-V4-Flash-DSpark` (HF cache under `HF_CACHE`)
-- served model name: configurable via `SERVED_MODEL_NAME` (example: `deepseek-v4-flash`)
+- model id: `deepseek-ai/DeepSeek-V4-Flash-0731` at the pinned revision
+- served model names: `deepseek-v4-flash-0731` and `deepseek-v4-flash-dspark`
 - `kv_cache_dtype=nvfp4_ds_mla`
 - default recipe: `max_model_len=1048576`, `max_num_seqs=4`,
-  `max_num_batched_tokens=16384`, `gpu_memory_utilization=0.82`, `MTP_NUM_TOKENS=3`
+  `max_num_batched_tokens=8192`, `gpu_memory_utilization=0.80`, `MTP_NUM_TOKENS=5`
 - `--moe-backend flashinfer_b12x`
-- `VLLM_USE_FLASHINFER_SAMPLER=1`, `VLLM_USE_B12X_WO_PROJECTION=1`
+- `VLLM_USE_FLASHINFER_SAMPLER=1`, `VLLM_USE_BREAKABLE_CUDAGRAPH=0`
 - `HF_HUB_OFFLINE=1` recommended after both nodes have a complete hub cache
 - fabric: explicit `VLLM_HOST_IP` / `WORKER_VLLM_HOST_IP`, plus matching
   `NCCL_SOCKET_IFNAME` / `TP_SOCKET_IFNAME` / `GLOO_SOCKET_IFNAME`
 
-Boot evidence on this cluster (Anemll image, 1M max-model-len profile):
+Historical preview boot evidence (not GA promotion evidence):
 
 ```text
 Available KV cache memory: 11.58 GiB
@@ -134,8 +142,9 @@ Maximum concurrency for 1,048,576 tokens per request: 1.13x
 Application startup complete.
 ```
 
-Direct API smoke: `/v1/models` HTTP 200 and OpenAI-compatible chat completions
-returned non-empty assistant content on both head and worker ranks.
+The GA canary must capture fresh `/v1/models`, primary-name, alias, reasoning,
+tool-call, long-context, and recovery evidence before this section is treated
+as an acceptance record.
 
 ### Real-life decode speed (after first token)
 
@@ -439,7 +448,7 @@ On this deployment there are three checks to make before blaming the weights:
    `recipe/vllm/v1/spec_decode/dspark_proposer.py` and overlay sources are
    consistent with the image you built.
 2. **Model cache on both nodes:** a full offline HF hub cache for
-   `deepseek-ai/DeepSeek-V4-Flash-DSpark` must exist on head **and** worker
+  `deepseek-ai/DeepSeek-V4-Flash-0731` at the pinned revision must exist on head **and** worker
    (`HF_HUB_OFFLINE=1` once complete). Incomplete caches or online re-downloads
    have filled worker disks and broken TP=2 start.
 3. **Decode/fallback safety:** for long OpenAI-compatible agent prompts, avoid
@@ -449,7 +458,7 @@ On this deployment there are three checks to make before blaming the weights:
    win.
 
 The compose launcher includes `--generation-config vllm`, sets `thinking=false`,
-uses DSpark speculative decoding with `MTP_NUM_TOKENS=3` and
+uses DSpark speculative decoding with `MTP_NUM_TOKENS=5` and
 `draft_sample_method=probabilistic`, and enables the FlashInfer sampler. For
 exact deterministic curl checks, send `temperature: 0` in the request body.
 
@@ -465,10 +474,10 @@ Validation gates to run after a live fix:
 direct vLLM prompts: clean
 direct concurrent vLLM prompts: clean
 agent harness prompts: clean, DeepSeek, no fallback
-MTP3 probabilistic draft sampling active
+MTP5 probabilistic draft sampling active
 ```
 
-This keeps NVFP4 KV and MTP3. Do not switch to fp8 or drop to a smaller fallback
+This keeps NVFP4 KV and MTP5. Do not switch to fp8 or drop to a smaller fallback
 model just to hide the symptom unless you intentionally accept the context and
 quality tradeoff.
 
@@ -549,8 +558,8 @@ the fleet-owned DGX host guard. At sustained critical pressure the guard calls
 `stop-deepseek-v4-flash-dspark.sh --host-guard-local`, which stops only the
 local rank without depending on the already-endangered peer or network.
 
-The protected profile retains the upstream 1,048,576-token context and four
-sequence slots, with `GPU_MEMORY_UTILIZATION=0.82` to add host headroom.
+The protected profile retains the GA 1,048,576-token context and four
+sequence slots, with `GPU_MEMORY_UTILIZATION=0.80` to add host headroom.
 KV cache sizing remains automatic; setting `KV_CACHE_MEMORY_BYTES` bypasses
 vLLM's profiler and previously collapsed effective capacity to 32K. Containers
 use `restart: "no"` because a single-rank Docker restart creates a fresh/stale
@@ -606,7 +615,7 @@ NCCL_IB_HCA=rocep1s0f1
 NCCL_SOCKET_IFNAME=enp1s0f1np1
 TP_SOCKET_IFNAME=enp1s0f1np1
 GLOO_SOCKET_IFNAME=enp1s0f1np1
-DSPARK_VLLM_IMAGE=ghcr.io/anemll/dspark-vllm-gx10:0.1.1
+DSPARK_VLLM_IMAGE=ghcr.io/anemll/dspark-vllm-gx10@sha256:a83948492cf13df455170fb42885f5ef4db54fefe0feff0f841ecbff464ac9d8
 ```
 
 Keep these **default** agent-serving knobs unless you are deliberately
@@ -616,13 +625,13 @@ recipe default):
 - `VLLM_HOST=0.0.0.0` if Hermes/OpenClaw or another machine must reach the API
 - `MAX_MODEL_LEN=1048576` (**1M**)
 - `MAX_NUM_SEQS=4`
-- `MAX_NUM_BATCHED_TOKENS=16384`
-- `GPU_MEMORY_UTILIZATION=0.82`
-- `MTP_NUM_TOKENS=3`
+- `MAX_NUM_BATCHED_TOKENS=8192`
+- `GPU_MEMORY_UTILIZATION=0.80`
+- `MTP_NUM_TOKENS=5`
 - `HF_HUB_OFFLINE=1` after both nodes have a full model cache
 - `VLLM_USE_FLASHINFER_SAMPLER=1`
-- `VLLM_DSPARK_GPU_REJECTED_CONTEXT_MASK=1`
-- `VLLM_USE_B12X_WO_PROJECTION=1`
+- `VLLM_USE_BREAKABLE_CUDAGRAPH=0`
+- `VLLM_USE_B12X_MOE=1`
 - `VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0`
 
 Pull the default runtime image on **head and worker**:
@@ -686,11 +695,12 @@ access at the network/firewall layer.
 
 ## Runtime Profile
 
-### C12 Agent-Serving Profile (default: 1M context)
+### GA 0731 Protected Agent-Serving Profile (default: 1M context)
 
 Core vLLM flags (from `docker-compose.dspark.yml`):
 
-- image: `ghcr.io/anemll/dspark-vllm-gx10:0.1.1` (override with `DSPARK_VLLM_IMAGE`)
+- image: `ghcr.io/anemll/dspark-vllm-gx10@sha256:a83948492cf13df455170fb42885f5ef4db54fefe0feff0f841ecbff464ac9d8`
+  (the digest resolves tag `0.1.1`; override with `DSPARK_VLLM_IMAGE`)
 - `/usr/local/bin/vllm serve …`
 - `--tensor-parallel-size 2`
 - `--distributed-executor-backend mp`
@@ -698,35 +708,27 @@ Core vLLM flags (from `docker-compose.dspark.yml`):
 - `--kv-cache-dtype nvfp4_ds_mla`
 - `--block-size 256`
 - `--max-model-len 1048576` (**default 1M**)
-- `--max-num-seqs 6`
+- `--max-num-seqs 4`
 - `--max-num-batched-tokens 8192`
-- `--max-cudagraph-capture-size 24` (`max_num_seqs * (MTP_NUM_TOKENS + 1)` → `6 * 4`)
-- `--gpu-memory-utilization 0.85`
+- `--max-cudagraph-capture-size 24` (`max_num_seqs * (MTP_NUM_TOKENS + 1)` → `4 * 6`)
+- `--gpu-memory-utilization 0.80`
 - `--moe-backend flashinfer_b12x`
 - `--async-scheduling`
 - `--enable-chunked-prefill`
-- `--speculative-config '{"method":"dspark","num_speculative_tokens":${MTP_NUM_TOKENS:-3},"draft_sample_method":"probabilistic"}'`
+- `--speculative-config '{"method":"dspark","num_speculative_tokens":${MTP_NUM_TOKENS:-5},"draft_sample_method":"probabilistic"}'`
 - `--generation-config vllm`
 
 Key runtime env:
 
-- `DSPARK_VLLM_IMAGE=ghcr.io/anemll/dspark-vllm-gx10:0.1.1`
+- `DSPARK_VLLM_IMAGE=ghcr.io/anemll/dspark-vllm-gx10@sha256:a83948492cf13df455170fb42885f5ef4db54fefe0feff0f841ecbff464ac9d8`
 - `HF_HUB_OFFLINE=1` when hub caches are complete on both nodes
 - `ENABLE_VLLM_GB10_PATCH=0` by default; set to `1` to load the optional
   `vllm_patch_gb10/` plugin and add `--quantization modelopt_gb10_hybrid`
 - `GB10_HYBRID_NVFP4_M_THRESHOLD=128`
 - `VLLM_USE_FLASHINFER_SAMPLER=1`
 - `VLLM_USE_B12X_MOE=1`
-- `VLLM_USE_B12X_WO_PROJECTION=1`
-- `VLLM_DSPARK_GPU_REJECTED_CONTEXT_MASK=1`
-- `VLLM_DSPARK_CONFIDENCE_SCHEDULER=off`
-- `VLLM_DSPARK_LOCAL_ARGMAX=1`
-- `VLLM_DSPARK_REPLICATE_MARKOV_W1=1`
-- `VLLM_DSPARK_FUSED_MARKOV_ARGMAX=0`
-- `VLLM_DSPARK_REFERENCE_KV_QUANT_DEQUANT=0`
-- `VLLM_DSV4_B12X_COMPRESSED_MLA=0`
-- `VLLM_DSV4_DSPARK_DEFER_TARGET_CAPTURE=0`
-- `B12X_W4A16_TC_DECODE=0`
+- `VLLM_USE_BREAKABLE_CUDAGRAPH=0`
+- `CUTE_DSL_ARCH=sm_121a`
 - `DG_JIT_NVCC_COMPILER=/usr/local/cuda/bin/nvcc`
 
 ### 200k Concurrency Profile
@@ -741,10 +743,9 @@ concurrency patch and set:
 
 ### 1M Single-Stream Legacy Profile
 
-For conservative single-stream testing, set `MAX_NUM_SEQS=1` and
-`VLLM_USE_B12X_WO_PROJECTION=0`. Keep `MTP_NUM_TOKENS=3` unless you are
-deliberately running an experiment; the current local runtime uses
-probabilistic DSpark draft sampling at MTP3.
+For conservative single-stream testing, set `MAX_NUM_SEQS=1`. Keep
+`MTP_NUM_TOKENS=5` unless you are deliberately running an experiment; the GA
+checkpoint uses probabilistic DSpark draft sampling at MTP5.
 
 ## Verify
 
@@ -831,14 +832,15 @@ blaming the DSpark weights.
 - The measured probes were p256/p512 with g64/g256. Rebenchmark if you change
   sampling, batching, context length, WO projection, compressed MLA, or the
   confidence scheduler.
-- The **default** agent-serving profile is `MAX_MODEL_LEN=1048576` (1M),
-  `MAX_NUM_SEQS=4`, `MAX_NUM_BATCHED_TOKENS=16384`,
-  `GPU_MEMORY_UTILIZATION=0.82`, `MTP_NUM_TOKENS=3`,
-  `DSPARK_VLLM_IMAGE=ds4-anemll-warmup:local`,
-  `VLLM_USE_FLASHINFER_SAMPLER=1`, `VLLM_DSPARK_GPU_REJECTED_CONTEXT_MASK=1`,
-  `VLLM_USE_B12X_WO_PROJECTION=1`, no generation override, and
-  `VLLM_DSV4_B12X_COMPRESSED_MLA=0`. Local `.env.dspark` may temporarily lower
-  context (for example 512k) without changing that recipe default.
+- The **default** agent-serving profile is the pinned
+  `deepseek-ai/DeepSeek-V4-Flash-0731` checkpoint, canonical served name
+  `deepseek-v4-flash-0731`, stable alias `deepseek-v4-flash-dspark`,
+  `MAX_MODEL_LEN=1048576` (1M), `MAX_NUM_SEQS=4`,
+  `MAX_NUM_BATCHED_TOKENS=8192`, `GPU_MEMORY_UTILIZATION=0.80`,
+  `MTP_NUM_TOKENS=5`, `DSPARK_VLLM_IMAGE=ghcr.io/anemll/dspark-vllm-gx10@sha256:a83948492cf13df455170fb42885f5ef4db54fefe0feff0f841ecbff464ac9d8`,
+  `VLLM_USE_BREAKABLE_CUDAGRAPH=0`, `VLLM_USE_FLASHINFER_SAMPLER=1`,
+  `VLLM_USE_B12X_MOE=1`, and no generation override. Local `.env.dspark` may
+  temporarily lower context without changing that recipe default.
 - Worker-first startup avoids a race during multi-node `mp` initialization and
   validates rendered compose on both nodes before starting containers.
 - Requires matching images on both nodes, correct NCCL/RoCE settings, and a

@@ -11,8 +11,8 @@ fi
 ENV_FILE="${ENV_FILE:-$SCRIPT_DIR/.env.dspark}"
 COMPOSE_FILE="${COMPOSE_FILE:-$SCRIPT_DIR/docker-compose.dspark.yml}"
 PROJECT_NAME="${PROJECT_NAME:-deepseek-v4-flash}"
-API_URL="${API_URL:-http://127.0.0.1:8888/v1/models}"
-CHAT_URL="${CHAT_URL:-http://127.0.0.1:8888/v1/chat/completions}"
+API_URL="${API_URL:-}"
+CHAT_URL="${CHAT_URL:-}"
 WAIT_ATTEMPTS="${WAIT_ATTEMPTS:-100}"
 WAIT_SECONDS="${WAIT_SECONDS:-15}"
 AGENT_WARMUP_TOKENS="${AGENT_WARMUP_TOKENS:-22000}"
@@ -22,6 +22,7 @@ PORT="${PORT:-8888}"
 ENABLE_VLLM_GB10_PATCH="${ENABLE_VLLM_GB10_PATCH:-0}"
 VLLM_GB10_PATCH_DIR="${VLLM_GB10_PATCH_DIR:-$SCRIPT_DIR/vllm_patch_gb10}"
 DSPARK_PROPOSER_FILE="${DSPARK_PROPOSER_FILE:-$SCRIPT_DIR/recipe/vllm/v1/spec_decode/dspark_proposer.py}"
+EXPECTED_DSPARK_VLLM_IMAGE="ghcr.io/anemll/dspark-vllm-gx10@sha256:a83948492cf13df455170fb42885f5ef4db54fefe0feff0f841ecbff464ac9d8"
 MONITOR_DIR="${MONITOR_DIR:-$SCRIPT_DIR/monitor}"
 MONITOR_OBSERVER_DIR="${MONITOR_OBSERVER_DIR:-$MONITOR_DIR/observer/disabled}"
 MONITOR_OBSERVER_ENABLED="${MONITOR_OBSERVER_ENABLED:-0}"
@@ -62,12 +63,43 @@ set -a
 source "$ENV_FILE"
 set +a
 
+: "${DSPARK_MODEL:?DSPARK_MODEL must be set in $ENV_FILE}"
+: "${DSPARK_MODEL_REVISION:?DSPARK_MODEL_REVISION must be set in $ENV_FILE}"
+: "${SERVED_MODEL_NAME:?SERVED_MODEL_NAME must be set in $ENV_FILE}"
+: "${SERVED_MODEL_COMPAT_ALIAS:?SERVED_MODEL_COMPAT_ALIAS must be set in $ENV_FILE}"
+: "${DSPARK_VLLM_IMAGE:?DSPARK_VLLM_IMAGE must be set in $ENV_FILE}"
+if [ "$DSPARK_VLLM_IMAGE" != "$EXPECTED_DSPARK_VLLM_IMAGE" ]; then
+  echo "Refusing to start with an unapproved runtime image: $DSPARK_VLLM_IMAGE" >&2
+  echo "Expected the pinned GA image: $EXPECTED_DSPARK_VLLM_IMAGE" >&2
+  exit 1
+fi
+if [ "$DSPARK_MODEL" != "deepseek-ai/DeepSeek-V4-Flash-0731" ]; then
+  echo "Refusing to start a non-GA checkpoint: DSPARK_MODEL=$DSPARK_MODEL" >&2
+  exit 1
+fi
+if [ "$DSPARK_MODEL_REVISION" != "9e165c30e2704aec5d9d593cce3eebd58bbef1cb" ]; then
+  echo "Refusing to start an unpinned or untested GA revision: DSPARK_MODEL_REVISION=$DSPARK_MODEL_REVISION" >&2
+  exit 1
+fi
+if [ "$SERVED_MODEL_NAME" != "deepseek-v4-flash-0731" ] || [ "$SERVED_MODEL_COMPAT_ALIAS" != "deepseek-v4-flash-dspark" ]; then
+  echo "Refusing to start with unexpected GA model names: primary=$SERVED_MODEL_NAME alias=$SERVED_MODEL_COMPAT_ALIAS" >&2
+  exit 1
+fi
+
+VLLM_PORT="${VLLM_PORT:-$PORT}"
+if ! [[ "$VLLM_PORT" =~ ^[0-9]+$ ]] || (( 10#$VLLM_PORT < 1 || 10#$VLLM_PORT > 65535 )); then
+  echo "VLLM_PORT must be an integer between 1 and 65535: $VLLM_PORT" >&2
+  exit 1
+fi
+PORT="$((10#$VLLM_PORT))"
+API_URL="${API_URL:-http://127.0.0.1:${VLLM_PORT}/v1/models}"
+CHAT_URL="${CHAT_URL:-http://127.0.0.1:${VLLM_PORT}/v1/chat/completions}"
+
 : "${WORKER_HOST:?WORKER_HOST must be set in $ENV_FILE}"
 : "${MASTER_ADDR:?MASTER_ADDR must be set in $ENV_FILE}"
 : "${MASTER_PORT:?MASTER_PORT must be set in $ENV_FILE}"
 : "${NCCL_IB_HCA:?NCCL_IB_HCA must be set in $ENV_FILE}"
 : "${NCCL_SOCKET_IFNAME:?NCCL_SOCKET_IFNAME must be set in $ENV_FILE}"
-: "${DSPARK_VLLM_IMAGE:?DSPARK_VLLM_IMAGE must be set in $ENV_FILE}"
 
 VLLM_HOST_IP="${VLLM_HOST_IP:-$MASTER_ADDR}"
 WORKER_VLLM_HOST_IP="${WORKER_VLLM_HOST_IP:-$WORKER_HOST}"
@@ -81,6 +113,50 @@ REMOTE_COMPOSE="cd $REMOTE_WORKER_DIR && env -u MASTER_ADDR -u MASTER_PORT -u NO
 STARTUP_LOG_SINCE=""
 MONITOR_COMPOSE_SOURCE_DIR="$MONITOR_DIR/observer/disabled"
 WORKER_MONITOR_SOURCE_DIR="./monitor/observer/disabled"
+
+verify_model_list() {
+  printf '%s' "$1" | python3 -c '
+import json
+import sys
+
+try:
+    payload = json.load(sys.stdin)
+    ids = {str(item["id"]) for item in payload.get("data", [])}
+except (ValueError, KeyError, TypeError) as exc:
+    raise SystemExit(f"/v1/models returned malformed JSON: {exc}")
+
+missing = [model for model in sys.argv[1:] if model not in ids]
+if missing:
+    joined = ", ".join(missing)
+    raise SystemExit(f"/v1/models is missing required served model ids: {joined}")
+' "$SERVED_MODEL_NAME" "$SERVED_MODEL_COMPAT_ALIAS"
+}
+
+verify_chat_response() {
+  local response="$1"
+  shift
+  printf '%s' "$response" | python3 -c '
+import json
+import sys
+
+try:
+    payload = json.load(sys.stdin)
+except ValueError as exc:
+    raise SystemExit(f"chat response was not valid JSON: {exc}")
+
+choices = payload.get("choices")
+if not isinstance(choices, list) or not choices:
+    raise SystemExit("chat response contained no choices")
+message = choices[0].get("message") or {}
+content = message.get("content") or message.get("reasoning_content") or message.get("reasoning")
+if not content:
+    raise SystemExit("chat response contained no assistant content")
+allowed = set(sys.argv[1:])
+reported_model = payload.get("model")
+if reported_model and reported_model not in allowed:
+    raise SystemExit(f"chat response reported unexpected model: {reported_model}")
+' "$@"
+}
 WORKER_MONITOR_STATE_DIR="./monitor/state/worker"
 
 need_cmd() {
@@ -164,13 +240,16 @@ print_resolved_profile() {
   echo "Resolved DSpark profile:"
   echo "  project: $PROJECT_NAME"
   echo "  image: $DSPARK_VLLM_IMAGE"
-  echo "  model: ${DSPARK_MODEL:-deepseek-ai/DeepSeek-V4-Flash-DSpark}"
-  echo "  served model: ${SERVED_MODEL_NAME:-deepseek-v4-flash-dspark}"
+  echo "  model: $DSPARK_MODEL"
+  echo "  model revision: $DSPARK_MODEL_REVISION"
+  echo "  served model: $SERVED_MODEL_NAME"
+  echo "  compatibility alias: $SERVED_MODEL_COMPAT_ALIAS"
   echo "  max model len: ${MAX_MODEL_LEN:-1048576}"
   echo "  max num seqs: ${MAX_NUM_SEQS:-4}"
-  echo "  max batched tokens: ${MAX_NUM_BATCHED_TOKENS:-16384}"
-  echo "  gpu memory utilization: ${GPU_MEMORY_UTILIZATION:-0.82}"
-  echo "  mtp speculative tokens: ${MTP_NUM_TOKENS:-3}"
+  echo "  max batched tokens: ${MAX_NUM_BATCHED_TOKENS:-8192}"
+  echo "  gpu memory utilization: ${GPU_MEMORY_UTILIZATION:-0.80}"
+  echo "  mtp speculative tokens: ${MTP_NUM_TOKENS:-5}"
+  echo "  cudagraph capture size: $(( ${MAX_NUM_SEQS:-4} * (${MTP_NUM_TOKENS:-5} + 1) ))"
   echo "  head host/ip: ${VLLM_HOST:-127.0.0.1} / $VLLM_HOST_IP"
   echo "  worker host/ip: $WORKER_HOST / $WORKER_VLLM_HOST_IP"
   echo "  worker dir: $WORKER_DIR"
@@ -256,6 +335,10 @@ docker image inspect "$DSPARK_VLLM_IMAGE" >/dev/null || {
   echo "Pull it (e.g. docker pull $DSPARK_VLLM_IMAGE) or run ./build-dspark-vllm-runtime.sh for a local Stage-C build." >&2
   exit 1
 }
+if ! docker image inspect "$DSPARK_VLLM_IMAGE" --format '{{json .RepoDigests}}' | grep -Fq "$EXPECTED_DSPARK_VLLM_IMAGE"; then
+  echo "Local Docker image is not verified against the pinned GA digest: $DSPARK_VLLM_IMAGE" >&2
+  exit 1
+fi
 
 ssh -o BatchMode=yes -o ConnectTimeout=10 "$WORKER_HOST" "true" >/dev/null || {
   echo "Cannot reach worker with passwordless SSH: $WORKER_HOST" >&2
@@ -265,6 +348,10 @@ ssh -o BatchMode=yes -o ConnectTimeout=10 "$WORKER_HOST" "true" >/dev/null || {
 ssh "$WORKER_HOST" "docker image inspect '$DSPARK_VLLM_IMAGE' >/dev/null" || {
   echo "Missing worker Docker image $DSPARK_VLLM_IMAGE." >&2
   echo "Pull it on the worker (e.g. docker pull $DSPARK_VLLM_IMAGE) or run ./build-dspark-vllm-runtime.sh." >&2
+  exit 1
+}
+ssh "$WORKER_HOST" "docker image inspect '$DSPARK_VLLM_IMAGE' --format '{{json .RepoDigests}}' | grep -Fq '$EXPECTED_DSPARK_VLLM_IMAGE'" || {
+  echo "Worker Docker image is not verified against the pinned GA digest: $DSPARK_VLLM_IMAGE" >&2
   exit 1
 }
 
@@ -326,20 +413,30 @@ compose_base 0 "" up -d
 echo "Waiting for DSpark vLLM API..."
 print_initial_startup_logs
 for _ in $(seq 1 "$WAIT_ATTEMPTS"); do
-  if curl -fsS --max-time 5 "$API_URL" >/dev/null 2>&1; then
-    echo "DeepSeek V4 Flash DSpark is running: $API_URL"
+  if models_payload="$(curl -fsS --max-time 5 "$API_URL")"; then
+    verify_model_list "$models_payload"
+    echo "DeepSeek V4 Flash GA 0731 is running: $API_URL"
     compose_base 0 "" ps
     remote_compose "docker compose -p '$PROJECT_NAME' --env-file .env.dspark -f docker-compose.dspark.yml ps"
-    echo "Running minimal OpenAI-compatible chat request..."
-    curl -fsS --max-time 60 "$CHAT_URL" \
+    echo "Running minimal OpenAI-compatible chat request against $SERVED_MODEL_NAME..."
+    primary_response="$(curl -fsS --max-time 60 "$CHAT_URL" \
       -H "Content-Type: application/json" \
-      -d '{"model":"'"${SERVED_MODEL_NAME:-deepseek-v4-flash-dspark}"'","messages":[{"role":"user","content":"Reply with OK."}],"max_tokens":8,"temperature":0.0}' >/dev/null
-    echo "Minimal chat request succeeded."
+      -d '{"model":"'"$SERVED_MODEL_NAME"'","messages":[{"role":"user","content":"Reply with OK."}],"max_tokens":8,"temperature":0.0}')"
+    verify_chat_response "$primary_response" "$SERVED_MODEL_NAME" "$SERVED_MODEL_COMPAT_ALIAS" "$DSPARK_MODEL"
+    echo "Primary model chat request succeeded."
+    if [ "$SERVED_MODEL_COMPAT_ALIAS" != "$SERVED_MODEL_NAME" ]; then
+      echo "Verifying stable compatibility alias $SERVED_MODEL_COMPAT_ALIAS..."
+      alias_response="$(curl -fsS --max-time 60 "$CHAT_URL" \
+        -H "Content-Type: application/json" \
+        -d '{"model":"'"$SERVED_MODEL_COMPAT_ALIAS"'","messages":[{"role":"user","content":"Reply with OK."}],"max_tokens":8,"temperature":0.0}')"
+      verify_chat_response "$alias_response" "$SERVED_MODEL_COMPAT_ALIAS" "$SERVED_MODEL_NAME" "$DSPARK_MODEL"
+      echo "Stable compatibility alias request succeeded."
+    fi
     if [ "$AGENT_WARMUP_TOKENS" -gt 0 ]; then
       echo "Running ${AGENT_WARMUP_TOKENS}-token agent-shape readiness request..."
       AGENT_WARMUP_TOKENS="$AGENT_WARMUP_TOKENS" \
         AGENT_WARMUP_MAX_COMPLETION_TOKENS="$AGENT_WARMUP_MAX_COMPLETION_TOKENS" \
-        SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-deepseek-v4-flash-dspark}" \
+        SERVED_MODEL_NAME="$SERVED_MODEL_NAME" \
         python3 -c '
 import json
 import os

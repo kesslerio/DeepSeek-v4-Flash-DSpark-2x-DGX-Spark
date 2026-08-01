@@ -1,4 +1,4 @@
-# Setup — A/B replicas, models, and step-by-step reproduction
+# Setup — GA 0731 two-node serving and historical A/B notes
 
 ## Hardware / fabric
 
@@ -10,18 +10,20 @@
 
 | | |
 |---|---|
-| Model | `deepseek-ai/DeepSeek-V4-Flash-DSpark` (MLA + sparse indexer, FP8 weights, DSpark γ=5 / rank-256 Markov head) |
-| KV cache | `fp8` |
+| Model | `deepseek-ai/DeepSeek-V4-Flash-0731` at revision `9e165c30e2704aec5d9d593cce3eebd58bbef1cb` (MLA + sparse indexer, FP8 weights, DSpark block size 5) |
+| KV cache | `nvfp4_ds_mla` |
 | Speculative | `{"method":"dspark","num_speculative_tokens":5}` |
-| Context | `max-model-len 262144` (recipe also supports up to ~900K single-stream) |
+| Context | `max-model-len 1048576` (protected GA profile; lower locally for smoke tests if needed) |
 
-> Both replicas serve the **same** DeepSeek-V4-Flash-DSpark weights. They differ
+> Historical A/B notes below refer to earlier preview recipes. The current GA
+> lane serves the **same** pinned DeepSeek-V4-Flash-0731 weights on both ranks.
+> The ranks differ
 > only in **packaging/launch recipe** (and, for B, the concurrency patch). There is
 > no separate "rafael model" vs "tonyd2wild model" — same checkpoint, two recipes.
 
 ## Runtime image (both)
 
-`vllm-dspark-runtime:clean` — a **thin overlay** (`COPY` the DSpark vLLM source files
+The historical runtime was `vllm-dspark-runtime:clean` — a **thin overlay** (`COPY` the DSpark vLLM source files
 + `py_compile`) on the prebuilt base `ghcr.io/bjk110/vllm-spark:unholy-fusion-prod-ready`
 (mirror of `aidendle94/sparkrun-vllm-ds4-gb10:production-ready`, the "unholy-fusion"
 build carrying the B12X MoE kernels for GB10). The DSpark overlay source is Rafael
